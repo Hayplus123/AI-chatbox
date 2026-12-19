@@ -12,6 +12,22 @@
         * { box-sizing: border-box; }
         body { margin: 0; min-height: 100dvh; }
         #chatContainer { scroll-behavior: smooth; }
+        #chatWorkspace { flex: 1 1 0%; min-height: 300px; min-width: 0; display: flex; }
+        #chatSidebar { width: 260px; flex: 0 0 260px; min-height: 0; display: flex; flex-direction: column; background: #111827; border-right: 1px solid #374151; }
+        #chatHistoryList { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+        .chat-history-item { display: block; width: 100%; min-width: 0; padding: .7rem .8rem; border: 1px solid transparent; border-radius: .7rem; background: transparent; color: #d1d5db; text-align: left; }
+        .chat-history-item:hover { background: #1f2937; border-color: #374151; }
+        .chat-history-item.active { background: #172554; border-color: #3b82f6; color: #eff6ff; }
+        .chat-history-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; font-weight: 650; }
+        .chat-history-date { display: block; margin-top: .2rem; color: #9ca3af; font-size: .67rem; }
+        #chatSidebarBackdrop { display: none; }
+        .chat-storage-status { color: #9ca3af; font-size: .68rem; line-height: 1.35; }
+        @media (max-width: 767px) {
+            #chatSidebar { position: fixed; z-index: 70; top: 0; bottom: 0; left: 0; width: min(84vw, 310px); transform: translateX(-105%); transition: transform .2s ease; box-shadow: 18px 0 45px #0008; }
+            #chatSidebar.open { transform: translateX(0); }
+            #chatSidebarBackdrop.open { display: block; position: fixed; inset: 0; z-index: 69; background: #0009; }
+            #chatWorkspace { min-height: 240px; }
+        }
         #userInput { max-height: 180px; }
         .message-bubble { overflow-wrap: anywhere; }
         .ai-code-block {
@@ -147,6 +163,7 @@
             <span id="memoryStatus" class="text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full">☁ Cloud Memory</span>
             <button id="soundToggleBtn" type="button" aria-pressed="true" class="text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 rounded-lg" title="Turn alert sounds on or off">🔊 Sound: On</button>
             <button id="notificationToggleBtn" type="button" aria-pressed="false" class="text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 rounded-lg" title="Enable or disable device notifications">🔔 Notifications: Off</button>
+            <button id="toggleChatsBtn" type="button" class="md:hidden text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 rounded-lg" aria-controls="chatSidebar" aria-expanded="false">💬 Chats</button>
             <select id="readAloudVoiceSelect" aria-label="Read-aloud voice" title="Choose the natural Gemini read-aloud voice" class="text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 px-2 py-2 rounded-lg">
                 <option value="Achird" selected>Voice: Friendly</option>
                 <option value="Sulafat">Voice: Warm</option>
@@ -309,8 +326,27 @@
 <!-- ================================================== -->
 <!-- CHAT                                               -->
 <!-- ================================================== -->
-<main id="chatContainer" class="flex-1 overflow-y-auto p-4 md:p-6 space-y-5 w-full">
-    <div class="flex items-start gap-3">
+<div id="chatWorkspace">
+    <div id="chatSidebarBackdrop" aria-hidden="true"></div>
+    <aside id="chatSidebar" aria-label="Saved chats">
+        <div class="p-4 border-b border-gray-800 space-y-3">
+            <div class="flex items-start justify-between gap-2">
+                <div>
+                    <h2 class="font-bold text-sm">💬 Chat history</h2>
+                    <p id="chatSaveStatus" class="chat-storage-status mt-1">Loading chats stored on this computer...</p>
+                </div>
+                <button id="closeChatsBtn" type="button" class="md:hidden text-gray-400 hover:text-white px-2" aria-label="Close chat history">✕</button>
+            </div>
+            <button id="newChatBtn" type="button" class="w-full bg-blue-600 hover:bg-blue-500 text-white rounded-lg px-3 py-2.5 text-sm font-semibold">＋ New chat</button>
+            <button id="exportChatsBtn" type="button" class="w-full bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-lg px-3 py-2 text-xs">↓ Export chat backup</button>
+        </div>
+        <div id="chatHistoryList" class="flex-1 p-2 space-y-1" aria-label="Saved conversations">
+            <p class="text-xs text-gray-500 p-3">Your saved chats will appear here.</p>
+        </div>
+        <div class="p-3 border-t border-gray-800 chat-storage-status">Chats are saved in this browser on this computer. Titles are generated only by your personal AI. Export a backup to keep a separate copy.</div>
+    </aside>
+    <main id="chatContainer" class="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 md:p-6 space-y-5 w-full">
+    <div id="chatWelcome" class="flex items-start gap-3">
         <div class="bg-blue-600 text-white rounded-full h-9 w-9 flex items-center justify-center font-bold text-xs shrink-0">AI</div>
         <div class="bg-gray-800 border border-gray-700 p-4 rounded-2xl max-w-[90%] md:max-w-[85%] text-sm leading-relaxed whitespace-pre-wrap">
 Welcome to AI Hub!
@@ -331,7 +367,8 @@ RESEARCH TRAINING:
 Use the Train panel to research a topic and save source-linked notes for future conversations.
         </div>
     </div>
-</main>
+    </main>
+</div>
 
 
 <!-- ================================================== -->
@@ -359,12 +396,12 @@ Use the Train panel to research a topic and save source-linked notes for future 
 <!-- INPUT                                              -->
 <!-- ================================================== -->
 <footer class="bg-gray-900 border-t border-gray-800 p-4">
-    <input id="attachmentInput" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.xml,.html,.htm,.css,.js,.mjs,.ts,.py,.java,.c,.cpp,.h,.hpp,.sql,.log,.jpg,.jpeg,.png,.webp,.gif,.mp3,.wav,.aac,.ogg,.flac,.m4a,.aiff,.aif,.opus,.webm">
+    <input id="attachmentInput" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.xml,.html,.htm,.css,.js,.mjs,.ts,.py,.java,.c,.cpp,.h,.hpp,.sql,.log,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,.mp3,.wav,.aac,.ogg,.flac,.m4a,.aiff,.aif,.opus,.webm,.mp4,.m4v,.mov,.mpeg,.mpg,.avi,.wmv,.flv,.3gp">
     <div class="flex flex-wrap items-center gap-2 mb-3">
         <button id="attachBtn" type="button" class="text-sm bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 rounded-lg">📎 Attach files</button>
         <div class="flex flex-col gap-1">
-            <span class="attachment-status">PDF, DOCX, text/code, images and audio · 7 MB per file · up to 4 files</span>
-            <span class="attachment-status">Privacy note: PDFs, images and audio are analyzed by Gemini before their extracted content is sent to your selected chat model.</span>
+            <span class="attachment-status">PDF, DOCX, text/code, photos, MP3/audio and MP4/video · 7 MB per file · up to 4 files</span>
+            <span class="attachment-status">Media note: Gemini extracts image descriptions, audio transcripts and video notes; only your personal AI models receive the extracted content.</span>
         </div>
     </div>
     <div id="attachmentList" class="hidden flex flex-wrap gap-2 mb-3"></div>
@@ -395,6 +432,14 @@ const STATUS_REFRESH_INTERVAL = 30 * 60 * 1000;
 // ====================================================
 
 const chatContainer = document.getElementById("chatContainer");
+const chatSidebar = document.getElementById("chatSidebar");
+const chatSidebarBackdrop = document.getElementById("chatSidebarBackdrop");
+const chatHistoryList = document.getElementById("chatHistoryList");
+const chatSaveStatus = document.getElementById("chatSaveStatus");
+const newChatBtn = document.getElementById("newChatBtn");
+const exportChatsBtn = document.getElementById("exportChatsBtn");
+const toggleChatsBtn = document.getElementById("toggleChatsBtn");
+const closeChatsBtn = document.getElementById("closeChatsBtn");
 const userInput = document.getElementById("userInput");
 const sendBtn = document.getElementById("sendBtn");
 const attachmentInput = document.getElementById("attachmentInput");
@@ -442,7 +487,17 @@ const trainingMessage = document.getElementById("trainingMessage");
 // 3. APPLICATION STATE
 // ====================================================
 
-let messages = [];
+let messages = []; // The last 100 messages sent as model context.
+let localChats = []; // Full chat transcripts are stored locally in IndexedDB.
+let activeChatId = null;
+let chatDatabase = null;
+let chatDatabasePromise = null;
+let chatWriteQueue = Promise.resolve();
+let chatStorageReady = false;
+let chatInitializationPromise = null;
+const chatTitleRequests = new Set();
+const CHAT_DATABASE_NAME = "AIHubLocalChatDatabase";
+const CHAT_DATABASE_VERSION = 1;
 let isSending = false;
 let attachmentQueue = [];
 let attachmentUploading = false;
@@ -553,6 +608,12 @@ function isMyAISelected() {
 function updateSearchAvailability() {
     const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
     const available = isMyAISelected() && !trainingActive;
+
+    attachBtn.disabled = !available || attachmentUploading;
+    attachmentInput.disabled = !available || attachmentUploading;
+    attachBtn.title = available
+        ? "Attach files, photos, audio or video for your personal AI."
+        : "File attachments are available only with Custom Gemma or Cloudflare AI when research training is not running.";
 
     searchToggle.disabled = !available;
     if (!available) searchToggle.checked = false;
@@ -1054,8 +1115,11 @@ function formatFileSize(bytes) {
 
 function attachmentKindFromFile(file) {
     const ext = (file.name.split(".").pop() || "").toLowerCase();
-    if (["jpg", "jpeg", "png", "webp", "gif"].includes(ext)) return "image";
-    if (["mp3", "wav", "aac", "ogg", "flac", "m4a", "aiff", "aif", "opus", "webm"].includes(ext)) return "audio";
+    const mime = String(file.type || "").toLowerCase();
+    if (mime.startsWith("image/") || ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif"].includes(ext)) return "image";
+    if (mime.startsWith("video/") || ["mp4", "m4v", "mov", "mpeg", "mpg", "avi", "wmv", "flv", "3gp"].includes(ext)) return "video";
+    if (mime.startsWith("audio/") || ["mp3", "wav", "aac", "ogg", "flac", "m4a", "aiff", "aif", "opus"].includes(ext)) return "audio";
+    if (ext === "webm") return "video";
     if (ext === "pdf") return "document";
     if (ext === "docx") return "word document";
     return "text/document";
@@ -1092,7 +1156,7 @@ function renderAttachmentQueue() {
         } else {
             const icon = document.createElement("span");
             icon.className = "text-xl";
-            icon.textContent = item.kind === "audio" ? "🎵" : item.kind === "document" || item.kind === "word document" ? "📄" : "🗎";
+            icon.textContent = item.kind === "audio" ? "🎵" : item.kind === "video" ? "🎬" : item.kind === "document" || item.kind === "word document" ? "📄" : "🗎";
             chip.appendChild(icon);
         }
 
@@ -1138,6 +1202,11 @@ async function removeQueuedAttachment(localId) {
 async function uploadSelectedFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+    if (!isPersonalAI(modelSelect.value) || ["running", "stopping"].includes(trainingSnapshot.status)) {
+        showFailoverNotification("Choose Custom Gemma or Cloudflare AI and make sure research training is not running before attaching files.", "warning");
+        attachmentInput.value = "";
+        return;
+    }
 
     const currentTotal = attachmentQueue.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
     let plannedTotal = currentTotal;
@@ -1204,7 +1273,7 @@ async function uploadSelectedFiles(fileList) {
             showFailoverNotification("Could not upload " + item.name + ": " + item.error, "error");
         } finally {
             attachmentUploading = false;
-            attachBtn.disabled = false;
+            updateSearchAvailability();
             renderAttachmentQueue();
         }
     }
@@ -1432,10 +1501,351 @@ function renderMessageContent(container, content) {
     });
 }
 
+function makeChatId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+    return "chat-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+
+function createChatRecord() {
+    const now = new Date().toISOString();
+    return {
+        id: makeChatId(),
+        title: "New chat",
+        titleGenerated: false,
+        createdAt: now,
+        updatedAt: now,
+        messages: []
+    };
+}
+
+function getActiveChatRecord() {
+    return localChats.find(chat => chat.id === activeChatId) || null;
+}
+
+function openChatDatabase() {
+    if (chatDatabase) return Promise.resolve(chatDatabase);
+    if (chatDatabasePromise) return chatDatabasePromise;
+    if (!window.indexedDB) return Promise.reject(new Error("This browser does not support local chat storage."));
+
+    chatDatabasePromise = new Promise((resolve, reject) => {
+        const request = window.indexedDB.open(CHAT_DATABASE_NAME, CHAT_DATABASE_VERSION);
+        request.onupgradeneeded = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains("chats")) {
+                const store = db.createObjectStore("chats", { keyPath: "id" });
+                store.createIndex("updatedAt", "updatedAt", { unique: false });
+            }
+        };
+        request.onsuccess = () => {
+            chatDatabase = request.result;
+            chatDatabase.onversionchange = () => chatDatabase.close();
+            resolve(chatDatabase);
+        };
+        request.onerror = () => reject(request.error || new Error("Could not open the local chat database."));
+        request.onblocked = () => reject(new Error("Local chat storage is blocked by another open AI Hub tab. Close the other tab and refresh."));
+    });
+    return chatDatabasePromise;
+}
+
+function readAllLocalChats(db) {
+    return new Promise((resolve, reject) => {
+        const transaction = db.transaction("chats", "readonly");
+        const request = transaction.objectStore("chats").getAll();
+        request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result : []);
+        request.onerror = () => reject(request.error || new Error("Could not read saved chats."));
+    });
+}
+
+function writeLocalChat(db, chat) {
+    return new Promise((resolve, reject) => {
+        const transaction = db.transaction("chats", "readwrite");
+        transaction.objectStore("chats").put(chat);
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error || new Error("Could not save this chat."));
+        transaction.onabort = () => reject(transaction.error || new Error("Saving this chat was interrupted."));
+    });
+}
+
+function safeChatMetadata(metadata) {
+    const source = metadata && typeof metadata === "object" ? metadata : {};
+    const safe = {};
+    if (source.smartMode) safe.smartMode = true;
+    if (source.memoryEnhanced) safe.memoryEnhanced = true;
+    if (source.searchSource) safe.searchSource = String(source.searchSource).slice(0, 100);
+    if (Array.isArray(source.attachments)) {
+        safe.attachments = source.attachments.slice(0, 4).map(file => ({
+            name: String(file.name || "Attachment").slice(0, 180),
+            kind: ["image", "audio", "document"].includes(file.kind) ? file.kind : "document"
+        }));
+    }
+    return safe;
+}
+
+function addMessageToCurrentChat(message) {
+    const chat = getActiveChatRecord();
+    if (!chat) return;
+    chat.messages.push({
+        role: message.role,
+        content: String(message.displayContent !== undefined ? message.displayContent : (message.content || "")),
+        contextContent: message.contextContent ? String(message.contextContent) : undefined,
+        metadata: safeChatMetadata(message.metadata)
+    });
+    chat.updatedAt = new Date().toISOString();
+    persistChatRecord(chat);
+}
+
+function persistChatRecord(chat) {
+    if (!chat) return Promise.resolve();
+    const snapshot = JSON.parse(JSON.stringify(chat));
+    localChats.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+    renderChatHistory();
+
+    chatWriteQueue = chatWriteQueue.then(async () => {
+        const db = await openChatDatabase();
+        await writeLocalChat(db, snapshot);
+        chatStorageReady = true;
+        chatSaveStatus.textContent = "Saved on this computer · " + localChats.length + " chat(s)";
+    }).catch(error => {
+        console.warn("Local chat save failed:", error);
+        chatStorageReady = false;
+        chatSaveStatus.textContent = "Local save problem: " + String(error.message || error).slice(0, 100);
+    });
+    return chatWriteQueue;
+}
+
+function renderChatHistory() {
+    if (!chatHistoryList) return;
+    chatHistoryList.replaceChildren();
+    const sorted = localChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+    if (!sorted.length) {
+        const empty = document.createElement("p");
+        empty.className = "text-xs text-gray-500 p-3";
+        empty.textContent = "No saved chats yet.";
+        chatHistoryList.appendChild(empty);
+        return;
+    }
+
+    sorted.forEach(chat => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chat-history-item" + (chat.id === activeChatId ? " active" : "");
+        button.title = chat.title || "New chat";
+        const title = document.createElement("span");
+        title.className = "chat-history-title";
+        title.textContent = chat.title || "New chat";
+        const date = document.createElement("span");
+        date.className = "chat-history-date";
+        date.textContent = formatChatDate(chat.updatedAt || chat.createdAt);
+        button.append(title, date);
+        button.addEventListener("click", () => openSavedChat(chat.id));
+        chatHistoryList.appendChild(button);
+    });
+}
+
+function formatChatDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Saved chat";
+    return date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function renderActiveChat() {
+    chatContainer.querySelectorAll(".ai-chat-entry").forEach(node => node.remove());
+    const welcome = document.getElementById("chatWelcome");
+    const chat = getActiveChatRecord();
+    const savedMessages = chat && Array.isArray(chat.messages) ? chat.messages : [];
+    if (welcome) welcome.classList.toggle("hidden", savedMessages.length > 0);
+    savedMessages.forEach(message => {
+        if (!message || !["user", "assistant"].includes(message.role)) return;
+        appendMessage(message.role, String(message.content || ""), message.metadata || {});
+    });
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+}
+
+async function requestLocalChatTitle(chatId, selectedModel) {
+    const chat = localChats.find(item => item.id === chatId);
+    if (!chat || chat.titleGenerated || chatTitleRequests.has(chatId)) return;
+    if (!Array.isArray(chat.messages) || chat.messages.filter(item => item.role === "user" || item.role === "assistant").length < 2) return;
+
+    const lastRequestAt = Number(chat.titleRequestAt || 0);
+    if (Date.now() - lastRequestAt < 60000) return;
+    chat.titleRequestAt = Date.now();
+    chatTitleRequests.add(chatId);
+    persistChatRecord(chat);
+
+    try {
+        const titleMessages = chat.messages.slice(0, 8).map(item => ({ role: item.role, content: item.content }));
+        const result = await apiRequest({
+            action: "generateChatTitle",
+            model: selectedModel,
+            messages: titleMessages
+        });
+        if (!result || !result.ok || !result.title) {
+            console.info("The personal AI did not generate a chat title yet:", result && result.error ? result.error : "No title returned.");
+            return;
+        }
+
+        const currentRecord = localChats.find(item => item.id === chatId);
+        if (!currentRecord || currentRecord.titleGenerated) return;
+        currentRecord.title = String(result.title).slice(0, 64);
+        currentRecord.titleGenerated = true;
+        currentRecord.titleModel = String(result.titleModel || "personal AI");
+        currentRecord.updatedAt = new Date().toISOString();
+        await persistChatRecord(currentRecord);
+        renderChatHistory();
+    } catch (error) {
+        console.warn("Personal AI chat-title generation failed:", error);
+    } finally {
+        chatTitleRequests.delete(chatId);
+    }
+}
+
+async function persistActiveChat() {
+    const chat = getActiveChatRecord();
+    if (!chat) return;
+    chat.updatedAt = new Date().toISOString();
+    await persistChatRecord(chat);
+}
+
+function closeChatSidebar() {
+    chatSidebar.classList.remove("open");
+    chatSidebarBackdrop.classList.remove("open");
+    if (toggleChatsBtn) toggleChatsBtn.setAttribute("aria-expanded", "false");
+}
+
+function toggleChatSidebar() {
+    const opening = !chatSidebar.classList.contains("open");
+    chatSidebar.classList.toggle("open", opening);
+    chatSidebarBackdrop.classList.toggle("open", opening);
+    if (toggleChatsBtn) toggleChatsBtn.setAttribute("aria-expanded", String(opening));
+}
+
+async function startNewChat() {
+    if (isSending || deepWorkActive) {
+        showFailoverNotification("Wait until the current AI response or Deep Research task finishes before switching chats.", "warning");
+        return;
+    }
+    await persistActiveChat();
+    messages = [];
+    attachmentQueue = [];
+    renderAttachmentQueue();
+    userInput.value = "";
+    userInput.style.height = "auto";
+    const chat = createChatRecord();
+    localChats.unshift(chat);
+    activeChatId = chat.id;
+    renderActiveChat();
+    renderChatHistory();
+    closeChatSidebar();
+    await persistChatRecord(chat);
+    userInput.focus();
+}
+
+async function openSavedChat(chatId) {
+    if (chatId === activeChatId) {
+        closeChatSidebar();
+        return;
+    }
+    if (isSending || deepWorkActive) {
+        showFailoverNotification("Wait until the current AI response or Deep Research task finishes before switching chats.", "warning");
+        return;
+    }
+    await persistActiveChat();
+    const chat = localChats.find(item => item.id === chatId);
+    if (!chat) return;
+    activeChatId = chat.id;
+    messages = (chat.messages || []).slice(-100).map(item => ({
+        role: item.role,
+        content: String(item.contextContent || item.content || ""),
+        metadata: safeChatMetadata(item.metadata)
+    }));
+    attachmentQueue = [];
+    renderAttachmentQueue();
+    userInput.value = "";
+    userInput.style.height = "auto";
+    renderActiveChat();
+    renderChatHistory();
+    closeChatSidebar();
+}
+
+async function exportAllChats() {
+    await persistActiveChat();
+    const backup = {
+        app: "AI Hub local chats",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        chats: localChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "AI-Hub-Chats-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    chatSaveStatus.textContent = "Backup downloaded · " + localChats.length + " chat(s)";
+}
+
+async function initializeLocalChats() {
+    if (chatInitializationPromise) return chatInitializationPromise;
+    chatInitializationPromise = (async () => {
+        try {
+            const db = await openChatDatabase();
+            const loaded = await readAllLocalChats(db);
+            localChats = loaded
+                .filter(chat => chat && typeof chat.id === "string" && Array.isArray(chat.messages))
+                .map(chat => ({
+                    id: chat.id,
+                    title: String(chat.title || "New chat").slice(0, 64),
+                    titleGenerated: chat.titleGenerated === true,
+                    titleRequestAt: Number(chat.titleRequestAt || 0),
+                    titleModel: String(chat.titleModel || ""),
+                    createdAt: chat.createdAt || new Date().toISOString(),
+                    updatedAt: chat.updatedAt || chat.createdAt || new Date().toISOString(),
+                    messages: chat.messages.filter(item => item && ["user", "assistant"].includes(item.role) && typeof item.content === "string").map(item => ({
+                        role: item.role,
+                        content: item.content,
+                        contextContent: typeof item.contextContent === "string" ? item.contextContent : undefined,
+                        metadata: safeChatMetadata(item.metadata)
+                    }))
+                }));
+            localChats.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+            if (!localChats.length) localChats.push(createChatRecord());
+            activeChatId = localChats[0].id;
+            messages = localChats[0].messages.slice(-100).map(item => ({
+                role: item.role,
+                content: String(item.contextContent || item.content || ""),
+                metadata: safeChatMetadata(item.metadata)
+            }));
+            chatStorageReady = true;
+            chatSaveStatus.textContent = "Saved on this computer · " + localChats.length + " chat(s)";
+            renderActiveChat();
+            renderChatHistory();
+            await persistChatRecord(getActiveChatRecord());
+        } catch (error) {
+            console.warn("AI Hub could not initialize local chat storage:", error);
+            if (!localChats.length) localChats.push(createChatRecord());
+            activeChatId = localChats[0].id;
+            chatSaveStatus.textContent = "Local storage unavailable · Export backups when possible";
+            renderActiveChat();
+            renderChatHistory();
+        }
+    })();
+    return chatInitializationPromise;
+}
+
+newChatBtn.addEventListener("click", startNewChat);
+exportChatsBtn.addEventListener("click", exportAllChats);
+if (toggleChatsBtn) toggleChatsBtn.addEventListener("click", toggleChatSidebar);
+if (closeChatsBtn) closeChatsBtn.addEventListener("click", closeChatSidebar);
+chatSidebarBackdrop.addEventListener("click", closeChatSidebar);
+
 function appendMessage(role, content, metadata = {}) {
     const isUser = role === "user";
     const wrapper = document.createElement("div");
     wrapper.className = `flex items-start gap-3 ${isUser ? "flex-row-reverse" : ""}`;
+    wrapper.classList.add("ai-chat-entry");
 
     const avatar = document.createElement("div");
     avatar.className = `${isUser ? "bg-emerald-600" : "bg-blue-600"} text-white rounded-full h-9 w-9 flex items-center justify-center font-bold text-xs shrink-0`;
@@ -1498,7 +1908,7 @@ function appendMessage(role, content, metadata = {}) {
                 card.appendChild(preview);
             } else {
                 const glyph = document.createElement("span");
-                glyph.textContent = file.kind === "audio" ? "🎵" : "📄";
+                glyph.textContent = file.kind === "audio" ? "🎵" : (file.kind === "video" ? "🎬" : "📄");
                 card.appendChild(glyph);
             }
             const label = document.createElement("span");
@@ -1654,7 +2064,11 @@ function updateDeepWorkDisplay(state) {
         if (!alreadyShown && state.finalReply) {
             if (deepWorkLoadingMessage && deepWorkLoadingMessage.isConnected) deepWorkLoadingMessage.remove();
             appendMessage("assistant", state.finalReply, { smartMode: true });
-            messages.push({ role: "assistant", content: state.finalReply });
+            const researchMessage = { role: "assistant", content: state.finalReply, metadata: { smartMode: true } };
+            messages.push(researchMessage);
+            if (messages.length > 100) messages = messages.slice(-100);
+            addMessageToCurrentChat(researchMessage);
+            requestLocalChatTitle(activeChatId, modelSelect.value);
             localStorage.setItem("ai_hub_deep_work_last_shown", String(state.jobId || ""));
             if (localStorage.getItem("ai_hub_deep_work_usage_id") !== String(state.jobId || "")) {
                 incrementUsage();
@@ -1794,6 +2208,7 @@ async function refreshServerStatus() {
 // ====================================================
 
 async function handleSend() {
+    if (chatInitializationPromise) await chatInitializationPromise;
     if (isSending) return;
 
     const text = userInput.value.trim();
@@ -1821,6 +2236,10 @@ async function handleSend() {
         showFailoverNotification("The selected model is unavailable. Please choose another available model.", "warning");
         return;
     }
+    if (attachmentsToSend.length && !isPersonalAI(modelSelect.value)) {
+        showFailoverNotification("Attachments can only be analyzed through your personal AI models. Select Custom Gemma or Cloudflare AI.", "warning");
+        return;
+    }
 
     isSending = true;
     sendBtn.disabled = true;
@@ -1833,11 +2252,20 @@ async function handleSend() {
     const memoryUserText = visibleUserText + (attachmentNames.length
         ? "\n\n[Attached files: " + attachmentNames.join(", ") + "]"
         : "");
-    appendMessage("user", visibleUserText, { attachments: attachmentsToSend.map(item => ({
+    const userMessageMetadata = { attachments: attachmentsToSend.map(item => ({
         name: item.name, kind: item.kind, previewUrl: item.previewUrl
-    })) });
-    messages.push({ role: "user", content: memoryUserText });
+    })) };
+    appendMessage("user", visibleUserText, userMessageMetadata);
+    const userMessageRecord = {
+        role: "user",
+        content: memoryUserText,
+        displayContent: visibleUserText,
+        contextContent: memoryUserText,
+        metadata: userMessageMetadata
+    };
+    messages.push(userMessageRecord);
     if (messages.length > 100) messages = messages.slice(-100);
+    addMessageToCurrentChat(userMessageRecord);
 
     const selectedModel = modelSelect.value;
     const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
@@ -2016,12 +2444,17 @@ async function handleSend() {
         // Keep Drive copies for the conversation archive, but clear the compose queue.
         attachmentQueue = [];
         renderAttachmentQueue();
-        appendMessage("assistant", reply, {
+        const assistantMessageMetadata = {
             smartMode: smartMode,
             searchSource: smartSearchSource,
             memoryEnhanced: smartMemorySearched && Boolean(smartMemoryContext)
-        });
-        messages.push({ role: "assistant", content: reply });
+        };
+        appendMessage("assistant", reply, assistantMessageMetadata);
+        const assistantMessageRecord = { role: "assistant", content: reply, metadata: assistantMessageMetadata };
+        messages.push(assistantMessageRecord);
+        if (messages.length > 100) messages = messages.slice(-100);
+        addMessageToCurrentChat(assistantMessageRecord);
+        requestLocalChatTitle(activeChatId, selectedModel);
         incrementUsage();
         playPingSound();
 
@@ -2391,6 +2824,7 @@ updateAlertButtons();
 updateSearchAvailability();
 updatePersonalModeAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
+initializeLocalChats();
 refreshServerStatus().finally(scheduleStatusPolling);
 
 </script>
