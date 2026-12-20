@@ -10,9 +10,21 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
     <style>
         * { box-sizing: border-box; }
-        body { margin: 0; min-height: 100dvh; }
-        #chatContainer { scroll-behavior: smooth; }
-        #chatWorkspace { flex: 1 1 0%; min-height: 300px; min-width: 0; display: flex; }
+        html, body { width: 100%; height: 100%; }
+        body { margin: 0; height: 100dvh; min-height: 0 !important; overflow: hidden; }
+        body > header, body > section { flex: 0 0 auto; }
+        #chatContainer { min-height: 0; scroll-behavior: smooth; overscroll-behavior: contain; }
+        #chatWorkspace { flex: 1 1 0%; height: 0; min-height: 0; min-width: 0; display: flex; overflow: hidden; }
+        #chatSidebar { height: 100%; min-height: 0; overflow: hidden; }
+        #chatHistoryList { flex: 1 1 0%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+        #trainingPanel { max-height: 42dvh; overflow-y: auto; overscroll-behavior: contain; }
+        .generated-file-card { display:flex; align-items:center; gap:.8rem; min-width:0; padding:.8rem .9rem; border:1px solid #334155; border-radius:.85rem; background:linear-gradient(135deg,#111827,#0f172a); }
+        .generated-file-icon { display:flex; align-items:center; justify-content:center; width:2.6rem; height:2.6rem; flex:0 0 auto; border:1px solid #475569; border-radius:.65rem; background:#1e293b; font-size:1.25rem; }
+        .generated-file-info { flex:1 1 auto; min-width:0; }
+        .generated-file-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#f1f5f9; font-weight:650; font-size:.84rem; }
+        .generated-file-meta { color:#94a3b8; font-size:.7rem; margin-top:.18rem; }
+        .generated-file-download { flex:0 0 auto; border:1px solid #2563eb; border-radius:.55rem; padding:.45rem .7rem; color:#dbeafe; background:#1d4ed8; font-size:.75rem; font-weight:650; }
+        .generated-file-download:hover { background:#2563eb; }
         #chatSidebar { width: 260px; flex: 0 0 260px; min-height: 0; display: flex; flex-direction: column; background: #111827; border-right: 1px solid #374151; }
         #chatHistoryList { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
         .chat-history-item { display: block; width: 100%; min-width: 0; padding: .7rem .8rem; border: 1px solid transparent; border-radius: .7rem; background: transparent; color: #d1d5db; text-align: left; }
@@ -26,7 +38,7 @@
             #chatSidebar { position: fixed; z-index: 70; top: 0; bottom: 0; left: 0; width: min(84vw, 310px); transform: translateX(-105%); transition: transform .2s ease; box-shadow: 18px 0 45px #0008; }
             #chatSidebar.open { transform: translateX(0); }
             #chatSidebarBackdrop.open { display: block; position: fixed; inset: 0; z-index: 69; background: #0009; }
-            #chatWorkspace { min-height: 240px; }
+            #chatWorkspace { min-height: 0; }
         }
         #userInput { max-height: 180px; }
         .message-bubble { overflow-wrap: anywhere; }
@@ -143,6 +155,8 @@
         }
         @media (max-width: 640px) {
             .model-selector, .training-select { width: 100%; }
+            body > header { max-height: 44dvh; overflow-y: auto; overscroll-behavior: contain; }
+            #trainingPanel { max-height: 32dvh; }
         }
     </style>
 </head>
@@ -507,7 +521,6 @@ const MAX_CLIENT_ATTACHMENTS = 4;
 let notificationTimer = null;
 let currentFailureState = {};
 let trainingSnapshot = { status: "inactive", processedCount: 0, latestLearned: [] };
-let previousSelectedModel = null;
 let wasTrainingActive = false;
 let lastTrainingError = "";
 let activeSpeechButton = null;
@@ -606,14 +619,13 @@ function isMyAISelected() {
 // ====================================================
 
 function updateSearchAvailability() {
-    const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
-    const available = isMyAISelected() && !trainingActive;
+    const available = isMyAISelected();
 
     attachBtn.disabled = !available || attachmentUploading;
     attachmentInput.disabled = !available || attachmentUploading;
     attachBtn.title = available
         ? "Attach files, photos, audio or video for your personal AI."
-        : "File attachments are available only with Custom Gemma or Cloudflare AI when research training is not running.";
+        : "File attachments are available with Custom Gemma or Cloudflare AI.";
 
     searchToggle.disabled = !available;
     if (!available) searchToggle.checked = false;
@@ -621,7 +633,7 @@ function updateSearchAvailability() {
     searchControl.classList.toggle("opacity-40", !available);
     searchControl.title = available
         ? "Web Search is available with your personal AI models."
-        : "Web Search is available only with your personal AI models when research training is not running.";
+        : "Web Search is available only with your personal AI models.";
 }
 
 function updatePersonalModeAvailability() {
@@ -1054,22 +1066,16 @@ function applyModelStates(modelStates) {
 }
 
 function applyTrainingRestrictions() {
-    const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
-
+    // Research training runs independently; it does not disable any chat model.
     Array.from(modelSelect.options).forEach(option => {
         const model = option.value;
         const baseLabel = option.dataset.baseLabel || option.textContent;
         const failure = currentFailureState[model];
-        const pausedForTraining = trainingActive && isPersonalAI(model);
 
-        option.disabled = Boolean(failure) || pausedForTraining;
-
+        option.disabled = Boolean(failure);
         if (failure) {
             option.textContent = baseLabel + " — UNAVAILABLE UNTIL 12 AM";
             option.title = "Failed today: " + String(failure.reason || "Unavailable");
-        } else if (pausedForTraining) {
-            option.textContent = baseLabel + " — PAUSED DURING TRAINING";
-            option.title = "Personal AI models are paused during research training.";
         } else {
             option.textContent = baseLabel;
             option.title = "";
@@ -1084,22 +1090,15 @@ function applyTrainingRestrictions() {
         option.title = failure ? String(failure.reason || "Unavailable") : "";
     });
 
-    // While training runs, automatically move away from personal AI.
-    if (trainingActive && isPersonalAI(modelSelect.value)) {
-        const fallbackOption = Array.from(modelSelect.options).find(option =>
-            !option.disabled && isExternalTrainingModel(option.value)
-        );
-        if (fallbackOption) modelSelect.value = fallbackOption.value;
-    }
-
     updateSearchAvailability();
 
     const hasHealthyResearchModel = Array.from(trainingModel.options)
         .some(option => !option.disabled);
-
+    const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
     startTrainingBtn.disabled = trainingActive || !hasHealthyResearchModel;
     stopTrainingBtn.disabled = !trainingActive || trainingSnapshot.status === "stopping";
 }
+
 
 
 // ====================================================
@@ -1338,13 +1337,22 @@ function splitMessageIntoBlocks(content) {
     for (const line of lines) {
         if (!fence) {
             const opening = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+            const fileMarker = line.match(/^\s*\[\[AIHUB_FILE:([a-zA-Z0-9_-]+)\]\]\s*$/);
+            if (fileMarker) {
+                flushText();
+                blocks.push({ type: "file", fileId: fileMarker[1] });
+                continue;
+            }
             if (opening) {
                 flushText();
                 const info = String(opening[2] || "").trim();
+                const filenameMatch = info.match(/(?:^|\s)filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+                const cleanInfo = info.replace(/(?:^|\s)filename\s*=\s*(?:"[^"]+"|'[^']+'|[^\s]+)/i, " ").trim();
                 fence = {
                     character: opening[1][0],
                     length: opening[1].length,
-                    language: info ? info.split(/\s+/)[0] : ""
+                    language: cleanInfo ? cleanInfo.split(/\s+/)[0] : "",
+                    filename: filenameMatch ? (filenameMatch[1] || filenameMatch[2] || filenameMatch[3] || "") : ""
                 };
                 codeLines = [];
             } else {
@@ -1362,6 +1370,8 @@ function splitMessageIntoBlocks(content) {
             blocks.push({
                 type: "code",
                 language: fence.language,
+                filename: fence.filename,
+                closed: true,
                 content: codeLines.join("\n")
             });
             fence = null;
@@ -1376,12 +1386,114 @@ function splitMessageIntoBlocks(content) {
         blocks.push({
             type: "code",
             language: fence.language,
+            filename: fence.filename,
+            closed: false,
             content: codeLines.join("\n")
         });
     }
     flushText();
 
     return blocks;
+}
+
+function safeGeneratedFilename(value, language) {
+    let name = String(value || "").trim().replace(/\\/g, "/").split("/").pop();
+    name = name.replace(/[\\:*?"<>|\u0000-\u001F]/g, "_").replace(/^\.+$/, "").slice(0, 120);
+    if (!name || name === "." || name === ".." || !/^[a-zA-Z0-9_. -]+\.[a-zA-Z0-9_-]{1,12}$/.test(name)) return "";
+    return name;
+}
+
+function generatedFileMime(filename, language) {
+    const extension = String(filename || "").split(".").pop().toLowerCase();
+    const types = {
+        html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", css: "text/css;charset=utf-8",
+        js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", cjs: "text/javascript;charset=utf-8",
+        ts: "text/plain;charset=utf-8", tsx: "text/plain;charset=utf-8", jsx: "text/javascript;charset=utf-8",
+        json: "application/json;charset=utf-8", xml: "application/xml;charset=utf-8", svg: "image/svg+xml",
+        md: "text/markdown;charset=utf-8", txt: "text/plain;charset=utf-8", py: "text/x-python;charset=utf-8",
+        gs: "text/javascript;charset=utf-8", java: "text/x-java-source;charset=utf-8", sql: "application/sql;charset=utf-8",
+        sh: "application/x-sh;charset=utf-8", ps1: "text/plain;charset=utf-8", yaml: "text/yaml;charset=utf-8", yml: "text/yaml;charset=utf-8"
+    };
+    return types[extension] || "text/plain;charset=utf-8";
+}
+
+function createCompactFileReply(reply) {
+    const blocks = splitMessageIntoBlocks(reply);
+    const generatedFiles = [];
+    const compact = blocks.map(block => {
+        if (block.type !== "code" || block.closed !== true || !block.filename || !String(block.content || "").trim()) {
+            if (block.type === "text") return block.content;
+            if (block.type === "file") return "[[AIHUB_FILE:" + block.fileId + "]]";
+            return "```" + (block.language || "") + "\n" + block.content + "\n```";
+        }
+
+        const filename = safeGeneratedFilename(block.filename, block.language);
+        // The filename annotation is the model's explicit signal that this is a complete,
+        // standalone file. Unrecognised filenames remain ordinary visible code blocks.
+        if (!filename) return "```" + (block.language || "") + "\n" + block.content + "\n```";
+
+        const file = {
+            id: "file-" + makeChatId().replace(/[^a-zA-Z0-9_-]/g, ""),
+            filename: filename,
+            language: String(block.language || "text").slice(0, 30),
+            mimeType: generatedFileMime(filename, block.language),
+            content: block.content,
+            sizeBytes: new Blob([block.content]).size,
+            lineCount: block.content.split("\n").length,
+            createdAt: new Date().toISOString()
+        };
+        generatedFiles.push(file);
+        return "[[AIHUB_FILE:" + file.id + "]]";
+    }).join("\n\n");
+
+    return { content: compact, generatedFiles: generatedFiles };
+}
+
+function downloadGeneratedFile(file, button) {
+    if (!file || typeof file.content !== "string") return;
+    const blob = new Blob([file.content], { type: file.mimeType || "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = file.filename || "generated-file.txt";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    if (button) {
+        const old = button.textContent;
+        button.textContent = "Ready";
+        setTimeout(() => { if (button.isConnected) button.textContent = old; }, 1200);
+    }
+}
+
+function renderGeneratedFileCard(container, file) {
+    if (!file) return;
+    const card = document.createElement("section");
+    card.className = "generated-file-card";
+    const icon = document.createElement("div");
+    icon.className = "generated-file-icon";
+    icon.textContent = "📄";
+    const info = document.createElement("div");
+    info.className = "generated-file-info";
+    const name = document.createElement("div");
+    name.className = "generated-file-name";
+    name.textContent = file.filename || "Generated file";
+    const meta = document.createElement("div");
+    meta.className = "generated-file-meta";
+    const bytes = Number(file.sizeBytes || new Blob([file.content || ""]).size);
+    const sizeText = bytes < 1024 ? bytes + " B" : (bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + " KB" : (bytes / (1024 * 1024)).toFixed(2) + " MB");
+    meta.textContent = String(file.language || "text").toUpperCase() + " · " + (file.lineCount || String(file.content || "").split("\n").length) + " lines · " + sizeText;
+    info.append(name, meta);
+    const download = document.createElement("button");
+    download.type = "button";
+    download.className = "generated-file-download";
+    download.textContent = "↓ Download";
+    download.title = "Download this complete standalone file to your device";
+    download.addEventListener("click", () => downloadGeneratedFile(file, download));
+    card.append(icon, info, download);
+    container.appendChild(card);
 }
 
 async function copyCodeBlock(code, button) {
@@ -1413,10 +1525,15 @@ async function copyCodeBlock(code, button) {
     }, 1400);
 }
 
-function renderMessageContent(container, content) {
+function renderMessageContent(container, content, generatedFiles = []) {
     const blocks = splitMessageIntoBlocks(content);
 
     blocks.forEach(block => {
+        if (block.type === "file") {
+            const file = generatedFiles.find(item => item && item.id === block.fileId);
+            renderGeneratedFileCard(container, file);
+            return;
+        }
         if (block.type === "text") {
             if (!block.content) return;
             const textPart = document.createElement("div");
@@ -1514,7 +1631,8 @@ function createChatRecord() {
         titleGenerated: false,
         createdAt: now,
         updatedAt: now,
-        messages: []
+        messages: [],
+        generatedFiles: []
     };
 }
 
@@ -1584,6 +1702,14 @@ function safeChatMetadata(metadata) {
 function addMessageToCurrentChat(message) {
     const chat = getActiveChatRecord();
     if (!chat) return;
+    if (!Array.isArray(chat.generatedFiles)) chat.generatedFiles = [];
+    if (Array.isArray(message.generatedFiles)) {
+        message.generatedFiles.forEach(file => {
+            const existing = chat.generatedFiles.find(item => item.id === file.id);
+            if (existing) Object.assign(existing, file);
+            else chat.generatedFiles.push(file);
+        });
+    }
     chat.messages.push({
         role: message.role,
         content: String(message.displayContent !== undefined ? message.displayContent : (message.content || "")),
@@ -1656,7 +1782,7 @@ function renderActiveChat() {
     if (welcome) welcome.classList.toggle("hidden", savedMessages.length > 0);
     savedMessages.forEach(message => {
         if (!message || !["user", "assistant"].includes(message.role)) return;
-        appendMessage(message.role, String(message.content || ""), message.metadata || {});
+        appendMessage(message.role, String(message.content || ""), message.metadata || {}, chat.generatedFiles || []);
     });
     chatContainer.scrollTop = chatContainer.scrollHeight;
 }
@@ -1803,6 +1929,9 @@ async function initializeLocalChats() {
                     titleModel: String(chat.titleModel || ""),
                     createdAt: chat.createdAt || new Date().toISOString(),
                     updatedAt: chat.updatedAt || chat.createdAt || new Date().toISOString(),
+                    generatedFiles: Array.isArray(chat.generatedFiles) ? chat.generatedFiles.filter(file =>
+                        file && typeof file.id === "string" && typeof file.content === "string"
+                    ) : [],
                     messages: chat.messages.filter(item => item && ["user", "assistant"].includes(item.role) && typeof item.content === "string").map(item => ({
                         role: item.role,
                         content: item.content,
@@ -1841,7 +1970,7 @@ if (toggleChatsBtn) toggleChatsBtn.addEventListener("click", toggleChatSidebar);
 if (closeChatsBtn) closeChatsBtn.addEventListener("click", closeChatSidebar);
 chatSidebarBackdrop.addEventListener("click", closeChatSidebar);
 
-function appendMessage(role, content, metadata = {}) {
+function appendMessage(role, content, metadata = {}, generatedFiles = []) {
     const isUser = role === "user";
     const wrapper = document.createElement("div");
     wrapper.className = `flex items-start gap-3 ${isUser ? "flex-row-reverse" : ""}`;
@@ -1891,7 +2020,7 @@ function appendMessage(role, content, metadata = {}) {
 
     const messageText = document.createElement("div");
     messageText.className = "space-y-3 message-content";
-    renderMessageContent(messageText, content);
+    renderMessageContent(messageText, content, generatedFiles);
     bubble.appendChild(messageText);
 
     if (isUser && Array.isArray(metadata.attachments) && metadata.attachments.length) {
@@ -2244,7 +2373,7 @@ async function handleSendOnce() {
         return;
     }
 
-    // Refresh first so the UI knows whether personal AI is paused.
+    // Refresh provider availability before sending the request.
     await refreshServerStatus();
 
     if (modelSelect.disabled) return;
@@ -2284,8 +2413,7 @@ async function handleSendOnce() {
     addMessageToCurrentChat(userMessageRecord);
 
     const selectedModel = modelSelect.value;
-    const trainingActive = ["running", "stopping"].includes(trainingSnapshot.status);
-    const manualSearchRequested = isPersonalAI(selectedModel) && !trainingActive && searchToggle.checked;
+    const manualSearchRequested = isPersonalAI(selectedModel) && searchToggle.checked;
     const smartMode = smartModeToggle.checked;
     const personalMode = isPersonalAI(selectedModel) ? personalModeSelect.value : "general";
     const loadingMessage = appendMessage("assistant", "Preparing your request...");
@@ -2456,8 +2584,10 @@ async function handleSendOnce() {
         if (data.error) throw new Error(data.error);
 
         const reply = extractReply(data);
+        const compactReply = createCompactFileReply(reply);
         loadingMessage.remove();
-        // Keep Drive copies for the conversation archive, but clear the compose queue.
+        // Keep complete standalone files in this browser's local chat record and keep
+        // only short file references in the conversation context sent on later turns.
         attachmentQueue = [];
         renderAttachmentQueue();
         const assistantMessageMetadata = {
@@ -2465,11 +2595,22 @@ async function handleSendOnce() {
             searchSource: smartSearchSource,
             memoryEnhanced: smartMemorySearched && Boolean(smartMemoryContext)
         };
-        appendMessage("assistant", reply, assistantMessageMetadata);
-        const assistantMessageRecord = { role: "assistant", content: reply, metadata: assistantMessageMetadata };
+        appendMessage("assistant", compactReply.content, assistantMessageMetadata, compactReply.generatedFiles);
+        const assistantMessageRecord = {
+            role: "assistant",
+            content: compactReply.content,
+            metadata: assistantMessageMetadata
+        };
+        // Keep large file contents out of the model conversation array. They are
+        // stored separately in the current browser's local chat record.
         messages.push(assistantMessageRecord);
         if (messages.length > 100) messages = messages.slice(-100);
-        addMessageToCurrentChat(assistantMessageRecord);
+        addMessageToCurrentChat({
+            role: assistantMessageRecord.role,
+            content: assistantMessageRecord.content,
+            metadata: assistantMessageRecord.metadata,
+            generatedFiles: compactReply.generatedFiles
+        });
         requestLocalChatTitle(activeChatId, selectedModel);
         incrementUsage();
         playPingSound();
@@ -2579,10 +2720,6 @@ function updateTrainingDisplay(state) {
     const wasActive = wasTrainingActive;
     const nowActive = ["running", "stopping"].includes(state.status);
 
-    if (nowActive && !wasActive) {
-        previousSelectedModel = modelSelect.value;
-    }
-
     trainingSnapshot = state;
     wasTrainingActive = nowActive;
     scheduleStatusPolling();
@@ -2606,10 +2743,6 @@ function updateTrainingDisplay(state) {
     applyTrainingRestrictions();
 
     if (!nowActive && wasActive) {
-        if (previousSelectedModel && !currentFailureState[previousSelectedModel]) {
-            modelSelect.value = previousSelectedModel;
-        }
-        previousSelectedModel = null;
         updateSearchAvailability();
     }
 
@@ -2750,7 +2883,7 @@ async function startTraining() {
         showFailoverNotification(
             "🧠 RESEARCH TRAINING STARTED\n\nTopic: " + topic +
             "\nDuration: " + trainingDuration.value + " minutes.\n\n" +
-            "Your personal AI models are paused until training ends.",
+            "Your AI models remain available while training runs.",
             "warning"
         );
     } catch (error) {
