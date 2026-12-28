@@ -1381,7 +1381,7 @@ attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.ta
 // Image/audio/video bytes are decoded in the browser. No Gemini media-analysis
 // request is made. Reports contain measured observations, not guessed labels.
 
-const MEDIA_ANALYSIS_VERSION = "4.0.0";
+const MEDIA_ANALYSIS_VERSION = "5.0.0";
 const MEDIA_MEMORY_KEY = "ai_hub_media_memory_v1";
 const MEDIA_MEMORY_MAX_RECORDS = 30;
 const MEDIA_REPORT_MAX_CHARS = 36000;
@@ -1604,6 +1604,76 @@ async function loadImageForAnalysis(file) {
     }
 }
 
+async function buildLosslessPixelArray(pixels, labels, width, height, onProgress = () => {}) {
+    const rows = new Array(height);
+    let representedPixels = 0;
+    let runCount = 0;
+    let singletonRunCount = 0;
+    let encodedCharacters = 0;
+    const toHex = value => Number(value).toString(16).padStart(2, "0").toUpperCase();
+
+    for (let y = 0; y < height; y++) {
+        const runs = [];
+        let x = 0;
+        while (x < width) {
+            const pixelIndex = y * width + x;
+            const byteIndex = pixelIndex * 4;
+            const r = pixels[byteIndex];
+            const g = pixels[byteIndex + 1];
+            const b = pixels[byteIndex + 2];
+            const alpha = pixels[byteIndex + 3];
+            const regionId = labels[pixelIndex] || 0;
+            const hex = "#" + toHex(r) + toHex(g) + toHex(b);
+
+            // Only merge horizontally adjacent pixels if their exact RGBA and
+            // connected-region IDs match. A one-pixel run is kept as a pixel.
+            let endX = x + 1;
+            while (endX < width) {
+                const nextPixel = y * width + endX;
+                const nextByte = nextPixel * 4;
+                if (pixels[nextByte] !== r || pixels[nextByte + 1] !== g ||
+                    pixels[nextByte + 2] !== b || pixels[nextByte + 3] !== alpha ||
+                    (labels[nextPixel] || 0) !== regionId) break;
+                endX++;
+            }
+            const runLength = endX - x;
+            // Format: xBase36.lengthBase36.#RRGGBB.alphaBase36.regionIdBase36
+            // The row index is y; expanding each run reconstructs every x position.
+            const token = x.toString(36) + "." + runLength.toString(36) + "." + hex + "." +
+                alpha.toString(36) + "." + regionId.toString(36);
+            runs.push(token);
+            encodedCharacters += token.length + (runs.length > 1 ? 1 : 0);
+            representedPixels += runLength;
+            runCount++;
+            if (runLength === 1) singletonRunCount++;
+            x = endX;
+        }
+        rows[y] = runs.join(",");
+        if (y > 0 && y % 32 === 0) {
+            onProgress("STEP 3/4 — Building complete pixel array: row " + y.toLocaleString() + "/" + height.toLocaleString() + "; represented " + representedPixels.toLocaleString() + "/" + (width * height).toLocaleString() + " pixels; " + singletonRunCount.toLocaleString() + " singleton pixel runs.");
+            await mediaYield();
+        }
+    }
+
+    if (representedPixels !== width * height || rows.length !== height) {
+        throw new Error("Lossless pixel-array verification failed: represented " + representedPixels + " of " + (width * height) + " pixel coordinates.");
+    }
+    return {
+        schema: "row-major-rgba-region-rle-v1",
+        encoding: "Each row is a comma-separated array of runs: xBase36.lengthBase36.#RRGGBB.alphaBase36.regionIdBase36. Expand each run horizontally for its length. A length of 1 is an individual pixel, not an omitted part.",
+        coordinateOrigin: "top-left; rows are y=0 through y=height-1; x increases left to right",
+        width: width,
+        height: height,
+        pixelCount: width * height,
+        representedPixels: representedPixels,
+        runCount: runCount,
+        singletonPixelRuns: singletonRunCount,
+        encodedCharacters: encodedCharacters,
+        losslessForDecodedCanvas: true,
+        rows: rows
+    };
+}
+
 async function analyzeImageCanvas(canvas, onProgress = () => {}, options = {}) {
     const startedAt = performance.now();
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -1817,6 +1887,13 @@ async function analyzeImageCanvas(canvas, onProgress = () => {}, options = {}) {
     if (mapTooLarge) pixelRegionMapRLE = "";
     onProgress("STEP 2/4 — Coordinate processing complete: region-map " + (pixelRegionMapRLE ? pixelRegionMapRLE.length.toLocaleString() + " characters encoded" : "not included") + "; " + regionCount.toLocaleString() + " connected regions total.");
     await mediaYield();
+    onProgress("STEP 3/4 — TRANSLATE: creating the complete lossless pixel array. Every coordinate is included, including isolated pixels and pixels that do not form a larger region...");
+    const pixelArray = await buildLosslessPixelArray(pixels, labels, width, height, onProgress);
+    if (pixelArray.representedPixels !== totalPixels) {
+        throw new Error("Pixel array is incomplete; refusing to hand off a partial image.");
+    }
+    onProgress("STEP 3/4 — Complete pixel array built: " + pixelArray.representedPixels.toLocaleString() + " / " + totalPixels.toLocaleString() + " pixels represented in " + pixelArray.runCount.toLocaleString() + " runs, including " + pixelArray.singletonPixelRuns.toLocaleString() + " individual single-pixel runs.");
+    await mediaYield();
 
     const palette = Array.from(paletteStats.values())
         .sort((a, b) => b.pixels - a.pixels)
@@ -1877,6 +1954,7 @@ async function analyzeImageCanvas(canvas, onProgress = () => {}, options = {}) {
         },
         regions: regions,
         palette: palette,
+        pixelArray: pixelArray,
         processingMs: Math.round(performance.now() - startedAt)
     };
 }
@@ -1955,6 +2033,7 @@ async function analyzeImageFileLocally(file, onProgress) {
                 colorSegmentation: features.colorSegmentation,
                 regions: features.regions,
                 palette: features.palette,
+                pixelArray: features.pixelArray,
                 detections: detections,
                 detectedText: detectedText,
                 textStatus: textStatus
@@ -2649,7 +2728,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < frameTimes.length; index++) {
             await seekVideoTo(video, frameTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = await analyzeImageCanvas(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail), { maxRegionRecords: 120, minReportedRegionPixels: 2, regionMapCharLimit: 0 });
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail), { maxRegionRecords: canvas.width * canvas.height, minReportedRegionPixels: 1, regionMapCharLimit: 0 });
             const detections = [];
             const colour = features.averageColour;
             const colourChange = previousColour
@@ -2666,7 +2745,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 brightnessChange: brightnessChange,
                 detections: detections,
                 colorRegions: features.regions,
-                colorPalette: features.palette.slice(0, 48),
+                colorPalette: features.palette,
+                pixelArray: features.pixelArray,
                 regionCount: features.colorSegmentation.regionCount
             });
             previousBrightness = features.meanBrightness;
@@ -2694,7 +2774,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < extraTimes.length; index++) {
             await seekVideoTo(video, extraTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail), { maxRegionRecords: 120, minReportedRegionPixels: 2, regionMapCharLimit: 0 });
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail), { maxRegionRecords: canvas.width * canvas.height, minReportedRegionPixels: 1, regionMapCharLimit: 0 });
             const detections = [];
             frames.push({
                 time: extraTimes[index],
@@ -2706,7 +2786,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 brightnessChange: 0,
                 detections: detections,
                 colorRegions: features.regions,
-                colorPalette: features.palette.slice(0, 48),
+                colorPalette: features.palette,
+                pixelArray: features.pixelArray,
                 regionCount: features.colorSegmentation.regionCount,
                 refined: true
             });
@@ -2763,7 +2844,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 baseFrameIntervalSeconds: frameInterval,
                 framesAnalyzed: frames.length,
                 refinedFrames: frames.filter(frame => frame.refined).length,
-                    frameColourRegions: frames.map(frame => ({ time: frame.time, regionCount: frame.regionCount || 0, regions: (frame.colorRegions || []).slice(0, 30), palette: (frame.colorPalette || []).slice(0, 20) })),
+                    frameColourRegions: frames.map(frame => ({ time: frame.time, regionCount: frame.regionCount || 0, regions: frame.colorRegions || [], palette: frame.colorPalette || [] })),
+                framePixelArrays: frames.map(frame => ({ time: frame.time, refined: Boolean(frame.refined), pixelArray: frame.pixelArray })),
                 audioWindowCount: audio.samples.length,
                 audioAverageRms: audio.samples.length ? audio.samples.reduce((sum, item) => sum + item.rms, 0) / audio.samples.length : null,
                 audioPitchToneMarkCount: Number(audio.measurements && audio.measurements.pitchToneMarkCount || 0),
@@ -3001,7 +3083,12 @@ function translateImageMeasurements(result, fileName, onProgress) {
     observations.push("STEP 2 — PROCESS: " + Number(segmentation.regionCount || 0).toLocaleString() + " connected regions were formed by 4-neighbour coordinate matching. Diagonal-only contact does not join components.");
     observations.push("Colour matching mode: " + String(segmentation.matchingMode || segmentation.method || "unknown") + ". Flat-colour/pixel-art images use exact RGB equality when the sampled palette is small; high-colour images use fine near-colour buckets to manage camera/compression variation. Each component receives its measured six-digit HEX colour.");
     observations.push("Pixels assigned: " + Number(segmentation.pixelsAssignedToRegions || m.pixelsScanned || 0).toLocaleString() + "; visible pixels: " + Number(segmentation.visiblePixels || m.pixelsScanned || 0).toLocaleString() + "; transparent pixels: " + Number(m.transparentPixels || 0).toLocaleString() + ".");
-    observations.push("Connected-region catalogue: " + regions.length + " component records included; " + Number(segmentation.omittedRegionCount || 0) + " smaller/remaining region records were not expanded in the AI report.");
+    const pixelArray = m.pixelArray && typeof m.pixelArray === "object" ? m.pixelArray : null;
+    if (!pixelArray || Number(pixelArray.representedPixels) !== Number(pixelArray.width) * Number(pixelArray.height)) {
+        throw new Error("The image does not contain a verified complete per-pixel array. Refusing to translate only its connected regions.");
+    }
+    observations.push("COMPLETE PIXEL ARRAY: " + Number(pixelArray.representedPixels).toLocaleString() + " of " + Number(pixelArray.pixelCount).toLocaleString() + " pixels included. " + Number(pixelArray.runCount).toLocaleString() + " runs; " + Number(pixelArray.singletonPixelRuns).toLocaleString() + " runs represent individual pixels that do not repeat horizontally with the same exact colour and region ID.");
+    observations.push("Connected-region catalogue: " + regions.length + " component records included; the full pixel array independently preserves every pixel, including any pixel belonging to an unexpanded component.");
     observations.push("Average image colour: " + String(m.averageColourHex || "unavailable") + "; mean brightness: " + Number(m.meanBrightness || 0).toFixed(2) + "/255; contrast deviation: " + Number(m.contrast || 0).toFixed(2) + ".");
 
     const regionLines = [];
@@ -3031,9 +3118,9 @@ function translateImageMeasurements(result, fileName, onProgress) {
     );
     if (palette.length) observations.push("The palette contains " + Number(segmentation.paletteColorCount || palette.length) + " matched RGB shade buckets; the " + paletteLines.length + " most common are listed below.");
 
-    const mapText = segmentation.pixelRegionMapRLE
-        ? "Coordinate map (each row y contains x+runLength=regionID entries): " + segmentation.pixelRegionMapRLE
-        : "A complete per-row region-ID map was not included in the AI text payload because it exceeded its configured size budget. The component catalogue and colour palette above are the translated data available to the AI.";
+    const mapText = pixelArray
+        ? "Complete coordinate pixel map is included in sourceMeasurements.pixelArray. The older region-only RLE map is redundant; the new pixel array preserves exact per-pixel HEX, alpha, and region ID for every coordinate, including isolated pixels."
+        : "ERROR: no complete pixel array is present. Translation should have stopped before hand-off.";
     if (Number(segmentation.omittedRegionCount || 0) > 0) interpretations.push("The image contained more connected components than were expanded individually in the report. The largest listed components and the dominant shade palette are available; the report explicitly identifies the omitted count.");
     interpretations.push("Each listed region is a set of pixels connected horizontally or vertically and matched to the same RGB key. In exact-RGB mode, its HEX is the exact source colour; in near-colour mode, its HEX is the rounded average of the original 8-bit RGB values inside that component.");
     interpretations.push("A HEX value such as #FFFFFF represents white. Nearby shades receive distinct measured HEX averages, so light grey, white and darker grey are not treated as identical unless their quantized matching bucket is the same.");
@@ -3049,6 +3136,8 @@ function translateImageMeasurements(result, fileName, onProgress) {
         "Working analysis dimensions: " + analysisWidth + " × " + analysisHeight + "; coordinates below are converted to original image dimensions where available.",
         "REGION RECORD FORMAT: region ID | exact average HEX | matching bucket HEX | pixel count | original-image x,y,width,height.",
         ...regionLines.slice(0, 120),
+        "COMPLETE PIXEL ARRAY: sourceMeasurements.pixelArray is a lossless row-by-row array. Every row y contains runs; expand each run as xBase36.lengthBase36.#RRGGBB.alphaBase36.regionIdBase36. length=1 means one individual pixel. No pixel is excluded because it is isolated or outside a connected component.",
+        "Pixel array verification: " + pixelArray.representedPixels + "/" + pixelArray.pixelCount + " pixels; " + pixelArray.rows.length + "/" + pixelArray.height + " rows.",
         "DOMINANT COLOUR PALETTE:", ...paletteLines.slice(0, 80),
         mapText,
         "CAUTIOUS INTERPRETATION:", ...interpretations.map(item => "- " + item),
@@ -3056,7 +3145,7 @@ function translateImageMeasurements(result, fileName, onProgress) {
     ];
     onProgress("STEP 3/4 — Image translation finished: " + regionRecords.length + " stored component records and " + paletteLines.length + " palette entries converted to readable coordinates and HEX colours; full region count " + Number(segmentation.regionCount || 0) + ".");
     return {
-        version: "2.0", kind: "image",
+        version: "3.0", kind: "image",
         observations: observations,
         predictions: predictions,
         interpretations: interpretations,
@@ -3069,9 +3158,10 @@ function translateImageMeasurements(result, fileName, onProgress) {
             averageColourHex: m.averageColourHex || "",
             segmentation: segmentation,
             regions: regionRecords,
-            palette: palette
+            palette: palette,
+            pixelArray: pixelArray
         },
-        translationStats: { regionRecordsTranslated: regionRecords.length, paletteEntriesTranslated: paletteLines.length, regionCount: Number(segmentation.regionCount || 0) },
+        translationStats: { regionRecordsTranslated: regionRecords.length, paletteEntriesTranslated: palette.length, regionCount: Number(segmentation.regionCount || 0), pixelsTranslated: pixelArray.representedPixels, pixelRuns: pixelArray.runCount, singletonPixels: pixelArray.singletonPixelRuns, pixelRows: pixelArray.rows.length },
         reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
     };
 }
@@ -3231,13 +3321,13 @@ function translateVideoMeasurements(result, onProgress) {
         ...predictions.map(item => "- " + item.description),
         "CAUTIOUS INTERPRETATION:",
         ...interpretations.map(item => "- " + item),
-        "BOUNDARIES: Only sampled frames were analyzed, not every encoded frame. This pipeline reports connected pixel-colour regions rather than object-recognition labels; audio RMS/peak/centroid are signal measurements; transcripts are recognition hypotheses. Timestamp proximity is not proof of causation or action."
+        "BOUNDARIES: The pixel arrays are complete for every sampled frame included in the timeline, but this decoder still samples the video rather than guaranteeing every encoded frame. This pipeline reports connected pixel-colour regions rather than object-recognition labels; audio RMS/peak/centroid are signal measurements; transcripts are recognition hypotheses. Timestamp proximity is not proof of causation or action."
     ];
     return {
-        version: "2.0", kind: "video", observations: observations,
+        version: "3.0", kind: "video", observations: observations,
         predictions: predictions, interpretations: interpretations,
         transcript: transcript ? { status: transcript.status, model: transcript.model || "", text: transcript.transcript || "", chunks: speechChunks.slice(0, 120), reason: transcript.reason || "" } : null,
-        timeline: timeline.slice(0, 90),
+        timeline: timeline,
         sourceMeasurements: {
             duration: Number(m.duration || 0), width: Number(m.width || 0), height: Number(m.height || 0),
             framesAnalyzed: Number(m.framesAnalyzed || sourceTimeline.length),
@@ -3245,10 +3335,11 @@ function translateVideoMeasurements(result, onProgress) {
             audioWindowCount: Number(m.audioWindowCount || 0),
             audioAverageRms: Number(m.audioAverageRms || 0),
             audioPitchToneMarkCount: Number(m.audioPitchToneMarkCount || audioPitchToneMarks.length),
-            audioPitchToneMarks: audioPitchToneMarks.slice(0, 320),
-            frameColourRegions: Array.isArray(m.frameColourRegions) ? m.frameColourRegions.slice(0, 60) : []
+            audioPitchToneMarks: audioPitchToneMarks,
+            frameColourRegions: Array.isArray(m.frameColourRegions) ? m.frameColourRegions : [],
+            framePixelArrays: Array.isArray(m.framePixelArrays) ? m.framePixelArrays : []
         },
-        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, videoAudioPitchToneMarksTranslated: Math.min(320, audioPitchToneMarks.length), transcriptChunks: speechChunks.length },
+        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, videoAudioPitchToneMarksTranslated: audioPitchToneMarks.length, transcriptChunks: speechChunks.length, framePixelArraysTranslated: Array.isArray(m.framePixelArrays) ? m.framePixelArrays.length : 0, videoPixelsTranslated: (m.framePixelArrays || []).reduce((sum, frame) => sum + Number(frame.pixelArray && frame.pixelArray.representedPixels || 0), 0) },
         reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
     };
 }
@@ -3320,7 +3411,10 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
         reports[item.id] = report;
         memories.push(report);
 
-        progressTracker.update("Saving processed and translated media memory for " + item.name, "Writing dimensions, connected colour-region/pitch-tone records, timeline, transcript reference and original-file ID to IndexedDB.");
+        const pixelReceipt = translated.kind === "image" && translated.sourceMeasurements && translated.sourceMeasurements.pixelArray
+            ? " Complete pixel grid: " + translated.sourceMeasurements.pixelArray.representedPixels.toLocaleString() + " pixels in " + translated.sourceMeasurements.pixelArray.runCount.toLocaleString() + " exact-colour/region runs; " + translated.sourceMeasurements.pixelArray.singletonPixelRuns.toLocaleString() + " singleton pixels."
+            : (translated.kind === "video" ? " Complete pixel grids are retained for " + (Array.isArray(translated.sourceMeasurements.framePixelArrays) ? translated.sourceMeasurements.framePixelArrays.length : 0) + " sampled frames." : "");
+        progressTracker.update("Saving processed and translated media memory for " + item.name, "Writing the complete per-pixel/per-frame arrays, connected-region acceleration records, pitch/tone records, timeline, transcript reference and original-file ID to IndexedDB." + pixelReceipt);
         let saved = false;
         let saveError = "";
         try {
@@ -4654,7 +4748,7 @@ async function handleSendOnce() {
         );
 
         if (Object.keys(clientMediaReports).length || mediaMemoryContext) {
-            updateRequestProgress("STEP 4 — Handing translated media data to your personal AI", "Sending the connected pixel-region/HEX catalogue or pitch/tone timeline, the measurements, timestamps and relevant previous media memories.");
+            updateRequestProgress("STEP 4 — Handing translated media data to your personal AI", "Sending every pixel in the lossless row/frame arrays, the connected-region acceleration records, exact HEX shades, timestamps, pitch/tone data and relevant previous media memories. No singleton pixel is discarded.");
         }
         updateRequestProgress("Personal AI interpreting the request", "The selected personal model is receiving the user's question together with the translated evidence. Waiting for the actual model response.");
         const data = await apiRequest({
@@ -4709,7 +4803,11 @@ async function handleSendOnce() {
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
             const handoffCoverage = (data.attachmentInfo || []).map(info => {
                 const parts = [];
+                if (Number.isFinite(info.imagePixelsAvailable)) parts.push("pixels " + Number(info.imagePixelsIncluded || 0) + "/" + info.imagePixelsAvailable + " handed off");
+                if (Number.isFinite(info.imagePixelRunsAvailable)) parts.push("pixel runs " + Number(info.imagePixelRunsIncluded || 0) + "/" + info.imagePixelRunsAvailable + " handed off");
                 if (Number.isFinite(info.imageRegionRecordsAvailable)) parts.push("image regions " + Number(info.imageRegionRecordsIncluded || 0) + "/" + info.imageRegionRecordsAvailable + " handed off");
+                if (Number.isFinite(info.videoFrameArraysAvailable)) parts.push("frame pixel arrays " + Number(info.videoFrameArraysIncluded || 0) + "/" + info.videoFrameArraysAvailable + " handed off");
+                if (Number.isFinite(info.videoPixelsAvailable)) parts.push("video pixels " + Number(info.videoPixelsIncluded || 0) + "/" + info.videoPixelsAvailable + " handed off");
                 if (Number.isFinite(info.audioPitchToneMarksAvailable)) parts.push("pitch/tone marks " + Number(info.audioPitchToneMarksIncluded || 0) + "/" + info.audioPitchToneMarksAvailable + " handed off");
                 if (Number.isFinite(info.timelinePointsAvailable)) parts.push("timeline points " + Number(info.timelinePointsIncluded || 0) + "/" + info.timelinePointsAvailable + " handed off");
                 if (Number.isFinite(info.videoFrameRecordsAvailable)) parts.push("video frame records " + Number(info.videoFrameRecordsIncluded || 0) + "/" + info.videoFrameRecordsAvailable + " handed off");
