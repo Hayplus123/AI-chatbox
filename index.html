@@ -1075,16 +1075,18 @@ function applyModelStates(modelStates) {
 }
 
 function applyTrainingRestrictions() {
-    // Research training runs independently; it does not disable any chat model.
+    // A cached failure is historical evidence, NOT proof that a model is
+    // currently offline. Never disable chat choices from this cache: the
+    // backend retries the explicitly selected model on the next real request.
     Array.from(modelSelect.options).forEach(option => {
         const model = option.value;
         const baseLabel = option.dataset.baseLabel || option.textContent;
         const failure = currentFailureState[model];
 
-        option.disabled = Boolean(failure);
+        option.disabled = false;
         if (failure) {
-            option.textContent = baseLabel + " — UNAVAILABLE UNTIL 12 AM";
-            option.title = "Failed today: " + String(failure.reason || "Unavailable");
+            option.textContent = baseLabel + " — PREVIOUS FAILURE (WILL RETRY)";
+            option.title = "A previous request failed: " + String(failure.reason || "Unknown error") + ". This cached record does not confirm the model is currently offline; AI Hub will retry it when selected.";
         } else {
             option.textContent = baseLabel;
             option.title = "";
@@ -4447,12 +4449,11 @@ async function handleSendOnce() {
         return;
     }
 
-    // Refresh provider availability before sending the request.
-    await refreshServerStatus();
-
-    if (modelSelect.disabled) return;
-    if (modelSelect.selectedOptions[0] && modelSelect.selectedOptions[0].disabled) {
-        showFailoverNotification("The selected model is unavailable. Please choose another available model.", "warning");
+    // Do not gate local media decoding on a cached provider-health result.
+    // The selected model is retried by the backend at hand-off time. The model
+    // selector itself should only be unavailable if the UI explicitly disables it.
+    if (modelSelect.disabled) {
+        showFailoverNotification("The model selector is temporarily unavailable. Please retry.", "warning");
         return;
     }
     if (attachmentsToSend.length && !isPersonalAI(modelSelect.value)) {
@@ -4636,6 +4637,12 @@ async function handleSendOnce() {
                 }
             }
         }
+
+        // Refresh provider status only after local decoding, processing, translation,
+        // and media-memory retrieval have had their chance to run. This status is
+        // informational; it must never suppress the local media pipeline.
+        updateRequestProgress("Checking the selected model", "Local media processing is complete. Refreshing provider status before the AI hand-off; a previous failure will be retried.");
+        await refreshServerStatus();
 
         // Stage 3: the request is now going to the model/failover queue.
         const writingLabel = (personalMode === "coding" || isLikelyCodingRequest(text))
