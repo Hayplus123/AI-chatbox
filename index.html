@@ -1379,10 +1379,10 @@ attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.ta
 // Image/audio/video bytes are decoded in the browser. No Gemini media-analysis
 // request is made. Reports contain measured observations, not guessed labels.
 
-const MEDIA_ANALYSIS_VERSION = "3.0.0";
+const MEDIA_ANALYSIS_VERSION = "4.0.0";
 const MEDIA_MEMORY_KEY = "ai_hub_media_memory_v1";
 const MEDIA_MEMORY_MAX_RECORDS = 30;
-const MEDIA_REPORT_MAX_CHARS = 14000;
+const MEDIA_REPORT_MAX_CHARS = 36000;
 let mediaAnalysisAudioContext = null;
 
 // Local inference only: these models run inside the browser. The first use
@@ -1602,87 +1602,279 @@ async function loadImageForAnalysis(file) {
     }
 }
 
-async function analyzeImageCanvas(canvas, onProgress = () => {}) {
+async function analyzeImageCanvas(canvas, onProgress = () => {}, options = {}) {
     const startedAt = performance.now();
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) throw new Error("Could not create a readable image canvas.");
     const width = canvas.width;
     const height = canvas.height;
     if (!width || !height) throw new Error("The decoded image has no pixels.");
+
+    // STEP 1 — IDENTIFY: decoded dimensions and coordinate space.
     const imageData = ctx.getImageData(0, 0, width, height);
     const pixels = imageData.data;
-    const colourBins = new Uint32Array(64);
-    const tileSums = Array.from({ length: 16 }, () => ({ r: 0, g: 0, b: 0, l: 0, n: 0 }));
-    let sumR = 0, sumG = 0, sumB = 0, sumL = 0, sumL2 = 0, count = 0;
-    let edgeSum = 0, edgeCount = 0;
-    let transparentCount = 0;
     const totalPixels = width * height;
-
-    function luminanceAt(x, y) {
-        const index = (y * width + x) * 4;
-        return 0.2126 * pixels[index] + 0.7152 * pixels[index + 1] + 0.0722 * pixels[index + 2];
+    // Choose exact RGB matching for flat-art/pixel-art images. For high-colour
+    // photographs, use a finer 5-bit/channel bucket so almost every noisy pixel
+    // does not become its own isolated component. Each region still gets its
+    // exact measured 8-bit average HEX colour.
+    const paletteProbe = new Set();
+    const probeCount = Math.min(50000, totalPixels);
+    const probeStride = Math.max(1, Math.floor(totalPixels / probeCount));
+    for (let probe = 0; probe < totalPixels && paletteProbe.size <= 2048; probe += probeStride) {
+        const pi = probe * 4;
+        if (pixels[pi + 3] < 8) continue;
+        paletteProbe.add((pixels[pi] << 16) | (pixels[pi + 1] << 8) | pixels[pi + 2]);
     }
+    const exactRgbMode = paletteProbe.size <= 2048;
+    const colorBits = exactRgbMode ? 8 : 5;
+    const shift = 8 - colorBits;
+    const maxChannel = (1 << colorBits) - 1;
+    const colorKeys = new Uint32Array(totalPixels);
+    const labels = new Uint32Array(totalPixels); // 0 = not visited; region IDs start at 1.
+    const queue = new Uint32Array(totalPixels);
+    const transparentKey = 0xffffffff;
+    let visiblePixels = 0;
+    let transparentPixels = 0;
+    let meanR = 0, meanG = 0, meanB = 0;
+    let meanL = 0, meanL2 = 0, edgeSum = 0, edgeCount = 0;
+    const tileSums = Array.from({ length: 16 }, () => ({ r: 0, g: 0, b: 0, l: 0, n: 0 }));
 
-    // Every pixel in the working image is inspected. Row batches yield to the
-    // browser so the real work remains visible and the page stays responsive.
+    const rgbHex = (r, g, b) => "#" + [r, g, b].map(v => Math.round(clampNumber(v, 0, 255)).toString(16).padStart(2, "0").toUpperCase()).join("");
+    const keyFor = (r, g, b) => exactRgbMode
+        ? ((r << 16) | (g << 8) | b)
+        : (((r >> shift) << (colorBits * 2)) | ((g >> shift) << colorBits) | (b >> shift));
+    const keyToHex = key => {
+        if (exactRgbMode) return rgbHex((key >> 16) & 255, (key >> 8) & 255, key & 255);
+        const r = (key >> (colorBits * 2)) & maxChannel;
+        const g = (key >> colorBits) & maxChannel;
+        const b = key & maxChannel;
+        return rgbHex(r * 255 / maxChannel, g * 255 / maxChannel, b * 255 / maxChannel);
+    };
+    const luminanceAt = index => 0.2126 * pixels[index * 4] + 0.7152 * pixels[index * 4 + 1] + 0.0722 * pixels[index * 4 + 2];
+
+    // Pre-pass: decode every visible pixel into a 15-bit RGB colour bucket.
+    // This is the exact lookup key used by the connected-component step.
     for (let y = 0; y < height; y++) {
+        const rowStart = y * width;
         for (let x = 0; x < width; x++) {
-            const index = (y * width + x) * 4;
-            const alpha = pixels[index + 3] / 255;
-            if (alpha < 0.03) { transparentCount++; continue; }
-            const r = pixels[index], g = pixels[index + 1], b = pixels[index + 2];
+            const p = rowStart + x;
+            const i = p * 4;
+            const a = pixels[i + 3];
+            if (a < 8) {
+                colorKeys[p] = transparentKey;
+                transparentPixels++;
+                continue;
+            }
+            const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+            colorKeys[p] = keyFor(r, g, b);
+            visiblePixels++;
             const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            sumR += r; sumG += g; sumB += b; sumL += l; sumL2 += l * l; count++;
-            const bin = ((r >> 6) * 16) + ((g >> 6) * 4) + (b >> 6);
-            colourBins[bin]++;
-            const tileX = Math.min(3, Math.floor(x / width * 4));
-            const tileY = Math.min(3, Math.floor(y / height * 4));
-            const tile = tileSums[tileY * 4 + tileX];
+            meanR += r; meanG += g; meanB += b; meanL += l; meanL2 += l * l;
+            const tx = Math.min(3, Math.floor(x / width * 4));
+            const ty = Math.min(3, Math.floor(y / height * 4));
+            const tile = tileSums[ty * 4 + tx];
             tile.r += r; tile.g += g; tile.b += b; tile.l += l; tile.n++;
-            if (x + 1 < width && y + 1 < height) {
-                const right = Math.abs(luminanceAt(x + 1, y) - l);
-                const down = Math.abs(luminanceAt(x, y + 1) - l);
-                edgeSum += (right + down) / 2;
+            if (x + 1 < width) {
+                edgeSum += Math.abs(luminanceAt(p + 1) - l);
+                edgeCount++;
+            }
+            if (y + 1 < height) {
+                edgeSum += Math.abs(luminanceAt(p + width) - l);
                 edgeCount++;
             }
         }
         if (y > 0 && y % 32 === 0) {
-            onProgress("Pixel decoder: scanned " + ((y * width).toLocaleString()) + " / " + totalPixels.toLocaleString() + " pixels (" + Math.round(y / height * 100) + "% of rows)...");
+            onProgress("STEP 1/2 — Identifying pixels: row " + y.toLocaleString() + "/" + height.toLocaleString() + "; decoded " + ((y * width).toLocaleString()) + "/" + totalPixels.toLocaleString() + " coordinates.");
             await mediaYield();
         }
     }
-    if (!count) throw new Error("The image appears to be fully transparent.");
-    const average = [sumR / count, sumG / count, sumB / count];
-    const meanL = sumL / count;
-    const contrast = Math.sqrt(Math.max(0, sumL2 / count - meanL * meanL));
-    const dominant = Array.from(colourBins.entries())
-        .map(([index, amount]) => ({ index, amount }))
-        .filter(item => item.amount > 0)
-        .sort((a, b) => b.amount - a.amount)
-        .slice(0, 5)
-        .map(item => {
-            const r = ((item.index >> 4) & 3) * 64 + 32;
-            const g = ((item.index >> 2) & 3) * 64 + 32;
-            const b = (item.index & 3) * 64 + 32;
-            return formatRgb([r, g, b]) + " (about " + (item.amount / count * 100).toFixed(1) + "%)";
-        });
+    if (!visiblePixels) throw new Error("The image appears to be fully transparent.");
+    onProgress("STEP 1/4 — IDENTIFY complete: " + width.toLocaleString() + " × " + height.toLocaleString() + "; inspected " + visiblePixels.toLocaleString() + " visible pixel coordinates and " + transparentPixels.toLocaleString() + " transparent pixels. Matching mode: " + (exactRgbMode ? "exact 24-bit RGB" : "5-bit/channel near-colour buckets") + ".");
+    await mediaYield();
+
+    // STEP 2 — PROCESS: flood-fill 4-connected pixels that share one quantized RGB colour.
+    // A component is anchored to its seed bucket, so gradual colour drift cannot chain-merge an entire gradient.
+    onProgress("STEP 2/4 — PROCESS: connecting adjacent pixels with matching RGB keys using left/right/up/down coordinates...");
+    await mediaYield();
+    const maxRegionRecords = Math.max(100, Number(options.maxRegionRecords || 10000));
+    const regions = [];
+    const paletteStats = new Map();
+    let regionCount = 0;
+    let assignedPixels = 0;
+    let scannedForRegions = 0;
+    let smallRegionCount = 0;
+    const minReportedRegionPixels = Math.max(1, Number(options.minReportedRegionPixels || 1));
+
+    for (let seed = 0; seed < totalPixels; seed++) {
+        if (labels[seed] !== 0 || colorKeys[seed] === transparentKey) continue;
+        const regionId = ++regionCount;
+        const seedKey = colorKeys[seed];
+        let head = 0, tail = 0;
+        queue[tail++] = seed;
+        labels[seed] = regionId;
+        let count = 0, sumR = 0, sumG = 0, sumB = 0;
+        let minX = width, minY = height, maxX = -1, maxY = -1, sumX = 0, sumY = 0;
+
+        while (head < tail) {
+            const p = queue[head++];
+            const x = p % width;
+            const y = Math.floor(p / width);
+            const i = p * 4;
+            const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+            count++; sumR += r; sumG += g; sumB += b; sumX += x; sumY += y;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+
+            // Check left, right, up and down. Diagonal contact alone does not connect regions.
+            let n;
+            if (x > 0) {
+                n = p - 1;
+                if (labels[n] === 0 && colorKeys[n] === seedKey) { labels[n] = regionId; queue[tail++] = n; }
+            }
+            if (x + 1 < width) {
+                n = p + 1;
+                if (labels[n] === 0 && colorKeys[n] === seedKey) { labels[n] = regionId; queue[tail++] = n; }
+            }
+            if (y > 0) {
+                n = p - width;
+                if (labels[n] === 0 && colorKeys[n] === seedKey) { labels[n] = regionId; queue[tail++] = n; }
+            }
+            if (y + 1 < height) {
+                n = p + width;
+                if (labels[n] === 0 && colorKeys[n] === seedKey) { labels[n] = regionId; queue[tail++] = n; }
+            }
+            scannedForRegions++;
+            if (scannedForRegions % 65536 === 0) {
+                onProgress("STEP 2/2 — Connecting same-colour pixels by coordinates: " + scannedForRegions.toLocaleString() + "/" + visiblePixels.toLocaleString() + " pixels assigned; " + regionCount.toLocaleString() + " connected regions found.");
+                await mediaYield();
+            }
+        }
+        assignedPixels += count;
+        const avgR = sumR / count, avgG = sumG / count, avgB = sumB / count;
+        const paletteHex = keyToHex(seedKey);
+        let palette = paletteStats.get(seedKey);
+        if (!palette) {
+            palette = { key: seedKey, paletteHex: paletteHex, pixels: 0, components: 0, sumR: 0, sumG: 0, sumB: 0 };
+            paletteStats.set(seedKey, palette);
+        }
+        palette.pixels += count; palette.components++; palette.sumR += sumR; palette.sumG += sumG; palette.sumB += sumB;
+
+        if (count >= minReportedRegionPixels) {
+            regions.push({
+                id: regionId,
+                pixels: count,
+                percent: count / visiblePixels * 100,
+                bounds: { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 },
+                centroid: { x: sumX / count, y: sumY / count },
+                averageRGB: [avgR, avgG, avgB].map(v => Math.round(v)),
+                hex: rgbHex(avgR, avgG, avgB),
+                paletteHex: paletteHex
+            });
+        } else {
+            smallRegionCount++;
+        }
+        if (regions.length > maxRegionRecords * 2) {
+            regions.sort((a, b) => b.pixels - a.pixels);
+            regions.length = maxRegionRecords;
+        }
+    }
+    regions.sort((a, b) => b.pixels - a.pixels);
+    if (regions.length > maxRegionRecords) regions.length = maxRegionRecords;
+    onProgress("STEP 2/4 — PROCESS complete: assigned " + assignedPixels.toLocaleString() + "/" + visiblePixels.toLocaleString() + " visible pixels to " + regionCount.toLocaleString() + " connected components; retained " + regions.length.toLocaleString() + " component records for colour translation.");
+    await mediaYield();
+
+    // Build a compact per-row region-ID map only when it is small enough to hand to the text model.
+    // The full connected-region catalogue is also retained in structured local media memory.
+    let pixelRegionMapRLE = "";
+    let mapTooLarge = false;
+    const configuredMapLimit = options.regionMapCharLimit === 0 ? 0 : Number(options.regionMapCharLimit || 14000);
+    const mapCharLimit = Math.max(2000, configuredMapLimit);
+    if (options.regionMapCharLimit === 0) mapTooLarge = true;
+    for (let y = 0; y < height && !mapTooLarge; y++) {
+        const parts = [];
+        let x = 0;
+        while (x < width) {
+            const p = y * width + x;
+            const label = labels[p];
+            let end = x + 1;
+            while (end < width && labels[y * width + end] === label) end++;
+            if (label !== 0) parts.push(x + "+" + (end - x) + "=" + label);
+            x = end;
+        }
+        const line = (y ? ";" : "") + y + ":" + parts.join(",");
+        if (pixelRegionMapRLE.length + line.length > mapCharLimit) mapTooLarge = true;
+        else pixelRegionMapRLE += line;
+        if (y > 0 && y % 128 === 0) {
+            onProgress("STEP 2/2 — Encoding coordinate map: row " + y.toLocaleString() + "/" + height.toLocaleString() + "; region-map text " + pixelRegionMapRLE.length.toLocaleString() + " characters.");
+            await mediaYield();
+        }
+    }
+    if (mapTooLarge) pixelRegionMapRLE = "";
+    onProgress("STEP 2/4 — Coordinate processing complete: region-map " + (pixelRegionMapRLE ? pixelRegionMapRLE.length.toLocaleString() + " characters encoded" : "not included") + "; " + regionCount.toLocaleString() + " connected regions total.");
+    await mediaYield();
+
+    const palette = Array.from(paletteStats.values())
+        .sort((a, b) => b.pixels - a.pixels)
+        .slice(0, 512)
+        .map(item => ({
+            paletteHex: item.paletteHex,
+            averageExactHex: rgbHex(item.sumR / item.pixels, item.sumG / item.pixels, item.sumB / item.pixels),
+            pixels: item.pixels,
+            connectedComponents: item.components,
+            percent: item.pixels / visiblePixels * 100
+        }));
+
+    const meanColour = [meanR / visiblePixels, meanG / visiblePixels, meanB / visiblePixels];
+    const meanBrightness = meanL / visiblePixels;
+    const brightnessVariation = Math.sqrt(Math.max(0, meanL2 / visiblePixels - meanBrightness * meanBrightness));
     const tiles = tileSums.map((tile, index) => ({
         index: index,
         averageBrightness: tile.n ? tile.l / tile.n : 0,
-        averageColour: tile.n ? [tile.r / tile.n, tile.g / tile.n, tile.b / tile.n] : [0, 0, 0],
+        averageColour: tile.n ? [tile.r / tile.n, tile.g / tile.n, tile.b / tile.n].map(v => Math.round(v)) : [0, 0, 0],
         samples: tile.n
     })).filter(tile => tile.samples > 0);
     const darkest = [...tiles].sort((a, b) => a.averageBrightness - b.averageBrightness).slice(0, 3);
     const brightest = [...tiles].sort((a, b) => b.averageBrightness - a.averageBrightness).slice(0, 3);
+
     return {
-        width, height, sampleCount: count, totalPixels: totalPixels, transparentPixels: transparentCount,
-        averageColour: average,
-        meanBrightness: meanL,
-        contrast: contrast,
+        width: width, height: height,
+        sampleCount: visiblePixels, totalPixels: totalPixels, transparentPixels: transparentPixels,
+        averageColour: meanColour, averageColourHex: rgbHex(meanColour[0], meanColour[1], meanColour[2]),
+        meanBrightness: meanBrightness, contrast: brightnessVariation,
         edgeChange: edgeCount ? edgeSum / edgeCount : 0,
-        dominantColours: dominant,
         darkestTiles: darkest.map(tile => "tile " + (tile.index + 1) + " brightness " + tile.averageBrightness.toFixed(1)),
         brightestTiles: brightest.map(tile => "tile " + (tile.index + 1) + " brightness " + tile.averageBrightness.toFixed(1)),
+        colorSegmentation: {
+            method: exactRgbMode
+                ? "4-connected flood fill using exact 24-bit RGB equality; each region reports its exact RGB HEX colour"
+                : "4-connected flood fill on 5-bit-per-channel near-colour buckets; each region reports its exact measured 8-bit average HEX colour",
+            matchingMode: exactRgbMode ? "exact-24-bit-rgb" : "5-bit-per-channel-near-colour",
+            colorBitsPerChannel: colorBits,
+            coordinateOrigin: "top-left; x increases right; y increases down",
+            coordinateWidth: width,
+            coordinateHeight: height,
+            connectivity: 4,
+            regionCount: regionCount,
+            pixelsAssignedToRegions: assignedPixels,
+            visiblePixels: visiblePixels,
+            reportedRegionCount: regions.length,
+            omittedRegionCount: Math.max(0, regionCount - regions.length),
+            smallRegionCount: smallRegionCount,
+            paletteColorCount: paletteStats.size,
+            paletteEntriesReported: palette.length,
+            paletteEntriesOmitted: Math.max(0, paletteStats.size - palette.length),
+            regionCatalogComplete: regionCount === regions.length,
+            pixelRegionMapRLE: pixelRegionMapRLE || null,
+            pixelRegionMapIncluded: Boolean(pixelRegionMapRLE),
+            pixelRegionMapOmittedReason: mapTooLarge
+                ? (options.regionMapCharLimit === 0 ? "The per-frame coordinate map was omitted by the video-frame compactness setting." : "The coordinate run-length map exceeded the configured text budget; region records and palette remain available.")
+                : ""
+        },
+        regions: regions,
+        palette: palette,
         processingMs: Math.round(performance.now() - startedAt)
     };
 }
@@ -1694,15 +1886,16 @@ async function analyzeImageFileLocally(file, onProgress) {
     try {
         const originalWidth = decoded.width || decoded.naturalWidth;
         const originalHeight = decoded.height || decoded.naturalHeight;
+        onProgress("STEP 1/4 — IDENTIFY: decoded image dimensions are " + originalWidth + " × " + originalHeight + " pixels; establishing the x/y coordinate grid...");
         const scale = Math.min(1, 2048 / Math.max(originalWidth, originalHeight));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(originalWidth * scale));
         canvas.height = Math.max(1, Math.round(originalHeight * scale));
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         ctx.drawImage(decoded, 0, 0, canvas.width, canvas.height);
-        onProgress("Running a full working-resolution pixel scan (every visible pixel)...");
-        const features = await analyzeImageCanvas(canvas, onProgress);
-        const detections = await detectObjectsLocally(canvas, onProgress);
+        onProgress("Running a full pixel scan at the declared working resolution " + canvas.width + " × " + canvas.height + "...");
+        const features = await analyzeImageCanvas(canvas, onProgress, { maxRegionRecords: 10000, regionMapCharLimit: 14000 });
+        const detections = []; // Pixel-region segmentation is the primary image engine; no object model is required.
         let detectedText = [];
         let textStatus = "No browser-native on-device OCR engine is available.";
         if ("TextDetector" in window) {
@@ -1716,30 +1909,28 @@ async function analyzeImageFileLocally(file, onProgress) {
                 textStatus = "Browser-native text detection failed: " + (error.message || String(error));
             }
         }
-        const objectLines = detections.length
-            ? detections.map(item => "- " + item.label + " · confidence " + (item.score * 100).toFixed(1) + "%" + (item.box ? " · box [" + [item.box.left, item.box.top, item.box.right, item.box.bottom].map(Math.round).join(", ") + "]" : ""))
-            : ["- The local object detector returned no objects above its 25% threshold."];
         const lines = [
-            "IMAGE DECODING, FULL-PIXEL ANALYSIS AND LOCAL OBJECT DETECTION",
+            "IMAGE DECODING AND CONNECTED PIXEL-REGION PROCESSING",
             "Original dimensions: " + originalWidth + " × " + originalHeight + " pixels.",
             "Analysis canvas: " + features.width + " × " + features.height + " pixels; inspected " + features.sampleCount.toLocaleString() + " visible pixels out of " + features.totalPixels.toLocaleString() + " decoded pixels (" + features.transparentPixels.toLocaleString() + " transparent pixels skipped).",
             "Average RGB colour: " + formatRgb(features.averageColour) + ".",
             "Average brightness (0–255): " + features.meanBrightness.toFixed(1) + ".",
             "Brightness variation (standard deviation): " + features.contrast.toFixed(1) + ".",
             "Average adjacent-pixel luminance change: " + features.edgeChange.toFixed(1) + ".",
-            "Most common coarse colour groups: " + features.dominantColours.join("; ") + ".",
+            "Connected colour regions: " + features.colorSegmentation.regionCount.toLocaleString() + " regions formed by four-direction coordinate connectivity.",
+            "Colour matching mode: " + features.colorSegmentation.matchingMode + "; every reported region has a measured six-digit HEX colour. Flat-colour images use exact RGB equality; high-colour images use near-colour buckets to avoid treating camera/compression noise as millions of separate objects.",
+            "Region records included: " + features.colorSegmentation.reportedRegionCount + "; omitted from the report: " + features.colorSegmentation.omittedRegionCount + ".",
+            "Per-row coordinate map: " + (features.colorSegmentation.pixelRegionMapIncluded ? "included as run-length encoded region IDs" : features.colorSegmentation.pixelRegionMapOmittedReason),
             "Darkest 4×4 spatial regions: " + features.darkestTiles.join("; ") + ".",
             "Brightest 4×4 spatial regions: " + features.brightestTiles.join("; ") + ".",
-            "LOCAL OBJECT DETECTION (YOLOS-tiny, quantized ONNX, browser inference): " + detections.length + " detections.",
-            ...objectLines,
             "Text detection: " + textStatus,
             detectedText.length ? "Candidate visible text (verify carefully): " + detectedText.join(" | ") : "No OCR text is claimed by this analysis.",
             "Measured processing time: " + ((performance.now() - startedAt) / 1000).toFixed(2) + " seconds.",
-            "Limitations: The object detector can miss objects, confuse similar categories, or return incorrect confidence scores. It detects only categories learned by its model; it does not provide general scene understanding or reliable OCR. Pixel statistics are measurements, not object labels."
+            "The core image result is the coordinate-connected colour map. No object-recognition model is required for this stage. Text detection is separate and only runs when the browser exposes an on-device TextDetector."
         ];
         return {
             kind: "image",
-            processor: "Browser LocalVisionEngine (full-pixel Canvas scan + YOLOS-tiny local ONNX object detector)",
+            processor: "Browser LocalVisionEngine (full pixel decode + 4-connected RGB colour-region segmentation + HEX colour translator)",
             summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
             metadata: {
                 width: originalWidth, height: originalHeight,
@@ -1756,9 +1947,12 @@ async function analyzeImageFileLocally(file, onProgress) {
                 meanBrightness: features.meanBrightness,
                 contrast: features.contrast,
                 edgeChange: features.edgeChange,
-                dominantColours: features.dominantColours,
+                averageColourHex: features.averageColourHex,
                 darkestTiles: features.darkestTiles,
                 brightestTiles: features.brightestTiles,
+                colorSegmentation: features.colorSegmentation,
+                regions: features.regions,
+                palette: features.palette,
                 detections: detections,
                 detectedText: detectedText,
                 textStatus: textStatus
@@ -1861,12 +2055,13 @@ function getAudioFrameFeatures(frame, sampleRate, previousMagnitudes) {
     }
     const rms = Math.sqrt(sumSquares / frame.length);
     const magnitudes = fftMagnitudes(frame);
-    let magnitudeSum = 0, weightedFrequency = 0;
+    let magnitudeSum = 0, weightedFrequency = 0, logMagnitudeSum = 0, positiveMagnitudeCount = 0;
     let low = 0, mid = 0, high = 0, flux = 0;
     for (let bin = 1; bin < magnitudes.length; bin++) {
         const magnitude = magnitudes[bin];
         const frequency = bin * sampleRate / frame.length;
         magnitudeSum += magnitude;
+        if (magnitude > 1e-12) { logMagnitudeSum += Math.log(magnitude); positiveMagnitudeCount++; }
         weightedFrequency += frequency * magnitude;
         if (frequency < 250) low += magnitude * magnitude;
         else if (frequency < 2000) mid += magnitude * magnitude;
@@ -1881,6 +2076,7 @@ function getAudioFrameFeatures(frame, sampleRate, previousMagnitudes) {
         peak: peak,
         zeroCrossingRate: crossings / Math.max(1, frame.length - 1),
         centroidHz: magnitudeSum ? weightedFrequency / magnitudeSum : 0,
+        spectralFlatness: positiveMagnitudeCount ? Math.exp(logMagnitudeSum / positiveMagnitudeCount) / (magnitudeSum / positiveMagnitudeCount || 1) : 0,
         lowEnergy: low,
         midEnergy: mid,
         highEnergy: high,
@@ -1889,160 +2085,320 @@ function getAudioFrameFeatures(frame, sampleRate, previousMagnitudes) {
     };
 }
 
+function midiNoteLabel(midi) {
+    const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    return names[((midi % 12) + 12) % 12] + (Math.floor(midi / 12) - 1);
+}
+
+function classifySpectralTone(centroidHz, flatness) {
+    const texture = flatness < 0.12 ? "harmonic/tonal" : (flatness > 0.48 ? "noise-like" : "mixed harmonic/noisy");
+    const brightness = centroidHz < 500 ? "low-frequency weighted" : (centroidHz < 2200 ? "mid-frequency weighted" : "high-frequency weighted");
+    return texture + ", " + brightness;
+}
+
+function extractSpectralPitchMarks(magnitudes, sampleRate, fftSize) {
+    const minBin = Math.max(2, Math.ceil(45 * fftSize / sampleRate));
+    const maxBin = Math.min(magnitudes.length - 2, Math.floor(5000 * fftSize / sampleRate));
+    let maximum = 0;
+    for (let i = minBin; i <= maxBin; i++) if (magnitudes[i] > maximum) maximum = magnitudes[i];
+    if (!maximum) return [];
+    const threshold = maximum * 0.105;
+    const peaks = [];
+    for (let i = minBin + 1; i < maxBin; i++) {
+        const left = magnitudes[i - 1], center = magnitudes[i], right = magnitudes[i + 1];
+        if (center < threshold || center < left || center < right) continue;
+        const l = Math.log(left + 1e-12), c = Math.log(center + 1e-12), r = Math.log(right + 1e-12);
+        const denominator = l - 2 * c + r;
+        const delta = Math.abs(denominator) > 1e-12 ? clampNumber(0.5 * (l - r) / denominator, -0.5, 0.5) : 0;
+        const frequencyHz = (i + delta) * sampleRate / fftSize;
+        if (frequencyHz < 45 || frequencyHz > 5000) continue;
+        const midiFloat = 69 + 12 * Math.log2(frequencyHz / 440);
+        const midi = Math.round(midiFloat);
+        const referenceHz = 440 * Math.pow(2, (midi - 69) / 12);
+        peaks.push({
+            frequencyHz: frequencyHz,
+            midi: midi,
+            note: midiNoteLabel(midi),
+            cents: 1200 * Math.log2(frequencyHz / referenceHz),
+            magnitude: center,
+            relativeStrength: center / maximum
+        });
+    }
+    peaks.sort((a, b) => b.magnitude - a.magnitude);
+    const selected = peaks.slice(0, 8);
+    // Mark likely harmonic relationships rather than silently treating every harmonic as a separate played note.
+    selected.forEach((peak, index) => {
+        const lower = selected.slice(index + 1);
+        let harmonicOf = null;
+        for (const candidate of lower) {
+            const ratio = peak.frequencyHz / candidate.frequencyHz;
+            const nearestInteger = Math.round(ratio);
+            if (nearestInteger >= 2 && nearestInteger <= 6 && Math.abs(ratio - nearestInteger) / nearestInteger < 0.025) {
+                harmonicOf = candidate.note;
+                break;
+            }
+        }
+        peak.possibleHarmonicOf = harmonicOf;
+        delete peak.magnitude;
+    });
+    return selected;
+}
+
 async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
     const startedAt = performance.now();
     const sampleRate = audioBuffer.sampleRate;
     const channels = audioBuffer.numberOfChannels;
     const sampleCount = audioBuffer.length;
-    const windowSize = 2048;
-    if (sampleCount < windowSize) throw new Error("The decoded audio is too short to analyze reliably.");
+    if (sampleCount < 2048) throw new Error("The decoded audio is too short to analyze reliably (fewer than 2,048 sample frames).");
     const channelData = Array.from({ length: channels }, (_, channel) => audioBuffer.getChannelData(channel));
 
-    // Pass 1: scan every decoded sample in 250 ms blocks.
+    // STEP 1 — identify decoded audio length, sample rate, channels and sample count.
+    onProgress("STEP 1/4 — IDENTIFY audio: " + audioBuffer.duration.toFixed(2) + " seconds; " + sampleRate + " Hz; " + channels + " channel(s); " + sampleCount.toLocaleString() + " sample frames.");
+    await mediaYield();
+
+    // STEP 2A — scan every decoded PCM sample frame for amplitude and silence statistics.
     const coarseSize = Math.max(1, Math.floor(sampleRate * 0.25));
     const coarse = [];
-    let globalPeak = 0;
-    let coarseRmsTotal = 0;
-    let allSampleSquares = 0;
+    let allSquares = 0, globalPeak = 0, silentFrames = 0;
     for (let start = 0; start < sampleCount; start += coarseSize) {
         const end = Math.min(sampleCount, start + coarseSize);
-        let sumSquares = 0, peak = 0, crossings = 0, previous = 0, count = 0;
+        let blockSquares = 0, blockPeak = 0;
         for (let i = start; i < end; i++) {
             let value = 0;
-            for (let channel = 0; channel < channels; channel++) value += channelData[channel][i] || 0;
+            for (let ch = 0; ch < channels; ch++) value += channelData[ch][i] || 0;
             value /= channels;
-            sumSquares += value * value;
-            allSampleSquares += value * value;
-            peak = Math.max(peak, Math.abs(value));
-            if (count && ((previous < 0 && value >= 0) || (previous >= 0 && value < 0))) crossings++;
-            previous = value;
-            count++;
+            blockSquares += value * value;
+            allSquares += value * value;
+            blockPeak = Math.max(blockPeak, Math.abs(value));
+            globalPeak = Math.max(globalPeak, Math.abs(value));
+            if (Math.abs(value) < 0.0007) silentFrames++;
         }
-        const rms = Math.sqrt(sumSquares / Math.max(1, count));
-        coarse.push({ start: start, time: (start + end) / (2 * sampleRate), rms: rms, peak: peak, zcr: crossings / Math.max(1, count - 1) });
-        coarseRmsTotal += rms;
-        globalPeak = Math.max(globalPeak, peak);
-        if (coarse.length % 16 === 0 || end === sampleCount) {
-            onProgress("Full PCM scan: processed " + end.toLocaleString() + " / " + sampleCount.toLocaleString() + " sample frames (" + formatSeconds(end / sampleRate) + " of " + formatSeconds(audioBuffer.duration) + ")...");
+        coarse.push({ start: start / sampleRate, end: end / sampleRate, rms: Math.sqrt(blockSquares / (end - start)), peak: blockPeak });
+        if (coarse.length % 8 === 0 || end === sampleCount) {
+            onProgress("STEP 2/4 — PROCESS PCM scan: " + end.toLocaleString() + "/" + sampleCount.toLocaleString() + " sample frames; " + coarse.length + " quarter-second regions measured.");
             await mediaYield();
         }
     }
 
-    const averageRms = coarseRmsTotal / Math.max(1, coarse.length);
-    const rmsFloor = Math.max(averageRms, 0.00001);
-    const maxPeak = Math.max(globalPeak, 0.00001);
-    const selectedBlocks = coarse.map((item, index) => {
-        const previous = coarse[Math.max(0, index - 1)];
-        const next = coarse[Math.min(coarse.length - 1, index + 1)];
-        const rmsChange = Math.max(Math.abs(item.rms - previous.rms), Math.abs(next.rms - item.rms)) / rmsFloor;
-        const zcrChange = Math.max(Math.abs(item.zcr - previous.zcr), Math.abs(next.zcr - item.zcr));
-        const peakChange = Math.max(Math.abs(item.peak - previous.peak), Math.abs(next.peak - item.peak)) / maxPeak;
-        const isEvent = rmsChange > 0.35 || zcrChange > 0.055 || peakChange > 0.35;
-        return { ...item, isEvent: isEvent };
-    });
+    onProgress("STEP 2A complete: scanned " + sampleCount.toLocaleString() + " of " + sampleCount.toLocaleString() + " decoded PCM sample frames; measured " + coarse.length + " quarter-second amplitude regions.");
+    await mediaYield();
 
-    const plannedWindows = selectedBlocks.reduce((sum, block) => sum + (block.isEvent ? 5 : 1), 0);
-    const frame = new Float32Array(windowSize);
-    const results = [];
-    const pitches = [];
-    let totalLow = 0, totalMid = 0, totalHigh = 0;
+    // STEP 2B — choose analysis resolution from measured changes in the coarse PCM scan.
+    // Fast-changing/transient blocks get shorter windows and more frequent marks;
+    // stable blocks get longer windows for finer frequency resolution with fewer marks.
+    const analysisWindows = [];
+    const seenWindowStarts = new Set();
+    const modeCounts = { fastChanging: 0, normal: 0, stable: 0 };
+    for (let blockIndex = 0; blockIndex < coarse.length; blockIndex++) {
+        const block = coarse[blockIndex];
+        const previousBlock = coarse[Math.max(0, blockIndex - 1)];
+        const relativeRmsChange = blockIndex === 0 ? 0 : Math.abs(block.rms - previousBlock.rms) / Math.max(0.002, block.rms, previousBlock.rms);
+        const crestFactor = block.peak / Math.max(0.0002, block.rms);
+        const fastChanging = relativeRmsChange > 0.38 || crestFactor > 4.8;
+        const stable = !fastChanging && relativeRmsChange < 0.12 && crestFactor < 3.2;
+        const mode = fastChanging ? "fast-changing" : (stable ? "stable" : "normal");
+        const requestedWindow = fastChanging ? 4096 : (stable ? 16384 : 8192);
+        const windowSize = Math.min(16384, Math.max(2048, requestedWindow));
+        const hopSize = fastChanging ? 1024 : (stable ? 4096 : 2048);
+        modeCounts[fastChanging ? "fastChanging" : (stable ? "stable" : "normal")]++;
+        const blockStart = Math.floor(block.start * sampleRate);
+        const blockEnd = Math.min(sampleCount, Math.ceil(block.end * sampleRate));
+        for (let start = blockStart; start < blockEnd; start += hopSize) {
+            const safeStart = Math.min(start, Math.max(0, sampleCount - windowSize));
+            if (seenWindowStarts.has(safeStart)) continue;
+            seenWindowStarts.add(safeStart);
+            analysisWindows.push({ start: safeStart, windowSize: windowSize, hopSize: hopSize, mode: mode });
+        }
+    }
+    analysisWindows.sort((a, b) => a.start - b.start);
+    // Even a very short clip receives at least one real FFT analysis window.
+    if (!analysisWindows.length) analysisWindows.push({ start: 0, windowSize: Math.min(16384, Math.max(2048, 2 ** Math.floor(Math.log2(sampleCount)))), hopSize: 1024, mode: "short-clip" });
+    const frameCount = analysisWindows.length;
+    const frame = new Float32Array(16384);
+    const frameResults = [];
+    const activeNotes = new Map();
+    const completedNotes = [];
     let previousMagnitudes = null;
-    let previousTime = -1;
-    let windowCounter = 0;
+    let previousWindowSize = 0;
+    let totalLow = 0, totalMid = 0, totalHigh = 0;
+    let pitchFrameCount = 0;
 
-    // Pass 2: all stable 250 ms regions get an FFT; regions that change rapidly
-    // get five short-time FFT windows. This is genuine adaptive analysis across
-    // the entire decoded track, not a small hand-picked subset.
-    for (let blockIndex = 0; blockIndex < selectedBlocks.length; blockIndex++) {
-        const block = selectedBlocks[blockIndex];
-        const offsets = block.isEvent ? [0.025, 0.075, 0.125, 0.175, 0.225] : [0.125];
-        for (const offset of offsets) {
-            const center = Math.min(audioBuffer.duration, block.time - 0.125 + offset);
-            const start = Math.max(0, Math.min(sampleCount - windowSize, Math.floor(center * sampleRate - windowSize / 2)));
-            for (let i = 0; i < windowSize; i++) {
-                let value = 0;
-                for (let channel = 0; channel < channels; channel++) value += channelData[channel][start + i] || 0;
-                frame[i] = value / channels;
-            }
-            const time = (start + windowSize / 2) / sampleRate;
-            const adjacentMagnitudes = previousMagnitudes && time - previousTime <= 0.09 ? previousMagnitudes : null;
-            const feature = getAudioFrameFeatures(frame, sampleRate, adjacentMagnitudes);
-            const pitch = windowCounter % 2 === 0 ? estimatePitchAutocorrelation(frame, sampleRate) : null;
-            results.push({
-                time: time, rms: feature.rms, peak: feature.peak, zcr: feature.zeroCrossingRate,
-                centroid: feature.centroidHz, low: feature.lowEnergy, mid: feature.midEnergy,
-                high: feature.highEnergy, flux: feature.spectralFlux, pitch: pitch, detailed: block.isEvent
+    function finishNoteSegment(midi, segment) {
+        const duration = Math.max(0, segment.end - segment.start);
+        if (segment.frameCount >= 2 && duration >= 0.055) {
+            const toneTag = Object.keys(segment.toneCounts).sort((a, b) => segment.toneCounts[b] - segment.toneCounts[a])[0] || "tone not classified";
+            completedNotes.push({
+                midi: midi,
+                note: midiNoteLabel(midi),
+                start: segment.start,
+                end: segment.end,
+                duration: duration,
+                averageFrequencyHz: segment.frequencySum / segment.frameCount,
+                averageCentsOffset: segment.centsSum / segment.frameCount,
+                averageStrength: segment.strengthSum / segment.frameCount,
+                averageRms: segment.rmsSum / segment.frameCount,
+                averageSpectralCentroidHz: segment.centroidSum / segment.frameCount,
+                averageSpectralFlatness: segment.flatnessSum / segment.frameCount,
+                toneProfile: toneTag,
+                frames: segment.frameCount
             });
-            if (pitch) pitches.push(pitch);
-            totalLow += feature.lowEnergy; totalMid += feature.midEnergy; totalHigh += feature.highEnergy;
-            previousMagnitudes = feature.magnitudes;
-            previousTime = time;
-            windowCounter++;
         }
-        if (blockIndex % 4 === 0 || blockIndex === selectedBlocks.length - 1) {
-            onProgress("Adaptive FFT/pitch analysis: " + windowCounter.toLocaleString() + " / " + plannedWindows.toLocaleString() + " windows; region " + (blockIndex + 1) + " / " + selectedBlocks.length + (block.isEvent ? " (rapid-change region, high detail)" : " (stable region)"));
+    }
+    function closeOldNotes(currentTime, force = false) {
+        for (const [midi, segment] of activeNotes.entries()) {
+            if (force || currentTime - segment.end > 0.24) {
+                finishNoteSegment(midi, segment);
+                activeNotes.delete(midi);
+            }
+        }
+    }
+
+    onProgress("STEP 2/4 — Adaptive FFT plan: " + analysisWindows.length.toLocaleString() + " analysis windows scheduled from measured signal changes (" + modeCounts.fastChanging + " fast-changing, " + modeCounts.normal + " normal, " + modeCounts.stable + " stable quarter-second blocks).");
+    await mediaYield();
+    for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+        const plan = analysisWindows[frameIndex];
+        const start = plan.start;
+        const windowSize = plan.windowSize;
+        const hopSize = plan.hopSize;
+        frame.fill(0);
+        for (let i = 0; i < windowSize; i++) {
+            const sampleIndex = start + i;
+            let value = 0;
+            if (sampleIndex < sampleCount) {
+                for (let ch = 0; ch < channels; ch++) value += channelData[ch][sampleIndex] || 0;
+                value /= channels;
+            }
+            frame[i] = value;
+        }
+        const frameInput = frame.subarray(0, windowSize);
+        const feature = getAudioFrameFeatures(frameInput, sampleRate, previousWindowSize === windowSize ? previousMagnitudes : null);
+        const timeStart = start / sampleRate;
+        const timeCenter = Math.min(audioBuffer.duration, (start + windowSize / 2) / sampleRate);
+        const noteMarks = extractSpectralPitchMarks(feature.magnitudes, sampleRate, windowSize);
+        const toneProfile = classifySpectralTone(feature.centroidHz, feature.spectralFlatness);
+        const lowShare = feature.lowEnergy / (feature.lowEnergy + feature.midEnergy + feature.highEnergy || 1);
+        const midShare = feature.midEnergy / (feature.lowEnergy + feature.midEnergy + feature.highEnergy || 1);
+        const highShare = feature.highEnergy / (feature.lowEnergy + feature.midEnergy + feature.highEnergy || 1);
+        totalLow += feature.lowEnergy; totalMid += feature.midEnergy; totalHigh += feature.highEnergy;
+        if (noteMarks.length) pitchFrameCount++;
+
+        frameResults.push({
+            time: timeCenter,
+            start: timeStart,
+            end: Math.min(audioBuffer.duration, (start + windowSize) / sampleRate),
+            rms: feature.rms,
+            peak: feature.peak,
+            zeroCrossingRate: feature.zeroCrossingRate,
+            spectralCentroidHz: feature.centroidHz,
+            spectralFlatness: feature.spectralFlatness,
+            spectralFlux: feature.spectralFlux,
+            lowShare: lowShare,
+            midShare: midShare,
+            highShare: highShare,
+            toneProfile: toneProfile,
+            detailMode: plan.mode,
+            windowSizeSamples: windowSize,
+            hopSamples: hopSize,
+            pitchMarks: noteMarks
+        });
+
+        const present = new Set();
+        for (const mark of noteMarks) {
+            present.add(mark.midi);
+            let segment = activeNotes.get(mark.midi);
+            if (!segment || timeStart - segment.end > 0.24) {
+                if (segment) {
+                    finishNoteSegment(mark.midi, segment);
+                    activeNotes.delete(mark.midi);
+                }
+                segment = {
+                    start: Math.max(0, timeStart), end: Math.min(audioBuffer.duration, timeStart + windowSize / sampleRate),
+                    lastFrame: frameIndex, frameCount: 0,
+                    frequencySum: 0, centsSum: 0, strengthSum: 0, rmsSum: 0, centroidSum: 0, flatnessSum: 0,
+                    toneCounts: {}
+                };
+                activeNotes.set(mark.midi, segment);
+            }
+            segment.end = Math.min(audioBuffer.duration, timeStart + windowSize / sampleRate);
+            segment.lastFrame = frameIndex;
+            segment.frameCount++;
+            segment.frequencySum += mark.frequencyHz;
+            segment.centsSum += mark.cents;
+            segment.strengthSum += mark.relativeStrength;
+            segment.rmsSum += feature.rms;
+            segment.centroidSum += feature.centroidHz;
+            segment.flatnessSum += feature.spectralFlatness;
+            segment.toneCounts[toneProfile] = (segment.toneCounts[toneProfile] || 0) + 1;
+        }
+        closeOldNotes(timeStart, false);
+        previousMagnitudes = feature.magnitudes;
+        previousWindowSize = windowSize;
+        if (frameIndex % 12 === 0 || frameIndex === frameCount - 1) {
+            onProgress("STEP 2/4 — Adaptive pitch/tone processing: " + (frameIndex + 1).toLocaleString() + "/" + frameCount.toLocaleString() + " FFT windows processed; " + pitchFrameCount.toLocaleString() + " frames contain peaks; " + completedNotes.length.toLocaleString() + " combined marks completed.");
             await mediaYield();
         }
     }
+    closeOldNotes(audioBuffer.duration + 1, true);
+    completedNotes.sort((a, b) => a.start - b.start || a.midi - b.midi);
 
-    results.sort((a, b) => a.time - b.time);
-    const totalBandEnergy = totalLow + totalMid + totalHigh || 1;
-    const byImportance = [...results].sort((a, b) => (b.flux * 0.65 + b.rms * 0.35) - (a.flux * 0.65 + a.rms * 0.35));
-    const events = [];
-    byImportance.forEach(item => {
-        if (events.length >= 18) return;
-        if (events.some(existing => Math.abs(existing.time - item.time) < 0.65)) return;
-        if (item.rms < averageRms * 1.25 && item.flux < 0.025) return;
-        events.push(item);
-    });
-    events.sort((a, b) => a.time - b.time);
-    const pitchMin = pitches.length ? Math.min(...pitches) : null;
-    const pitchMax = pitches.length ? Math.max(...pitches) : null;
-    const detailedCount = results.filter(item => item.detailed).length;
+    const rmsAverage = Math.sqrt(allSquares / Math.max(1, sampleCount));
+    const bandTotal = totalLow + totalMid + totalHigh || 1;
+    const pitchMarksForAI = completedNotes.slice(0, 1200);
+    const timelineForAI = frameResults.filter((_, index) => index % 2 === 0).slice(0, 1200).map(item => ({
+        time: item.time, start: item.start, end: item.end,
+        rms: item.rms, peak: item.peak,
+        centroidHz: item.spectralCentroidHz,
+        spectralFlatness: item.spectralFlatness,
+        spectralFlux: item.spectralFlux,
+        toneProfile: item.toneProfile,
+        detailMode: item.detailMode,
+        windowSizeSamples: item.windowSizeSamples,
+        hopSamples: item.hopSamples,
+        frequencyBandShare: { low: item.lowShare, mid: item.midShare, high: item.highShare },
+        pitchMarks: item.pitchMarks.slice(0, 5)
+    }));
+
     const lines = [
-        "AUDIO DECODING AND FULL-TRACK ADAPTIVE DIGITAL SIGNAL ANALYSIS",
-        "Duration: " + audioBuffer.duration.toFixed(2) + " seconds.",
-        "Decoded sample rate: " + sampleRate + " Hz; channels: " + channels + "; total decoded sample frames: " + sampleCount.toLocaleString() + ".",
-        "PCM scan: every sample frame inspected in " + coarse.length.toLocaleString() + " regions of approximately 250 ms.",
-        "Detailed analysis: " + results.length.toLocaleString() + " FFT windows across the complete recording; " + detailedCount.toLocaleString() + " windows belonged to rapid-change regions. " + (results.length ? "" : "No FFT windows were completed."),
-        "Average RMS amplitude across the complete PCM scan: " + Math.sqrt(allSampleSquares / Math.max(1, sampleCount)).toFixed(5) + "; maximum peak amplitude: " + globalPeak.toFixed(5) + ".",
-        "Frequency-band energy share in detailed windows: low (<250 Hz) " + (totalLow / totalBandEnergy * 100).toFixed(1) + "%, mid (250–2000 Hz) " + (totalMid / totalBandEnergy * 100).toFixed(1) + "%, high (>2000 Hz) " + (totalHigh / totalBandEnergy * 100).toFixed(1) + "%.",
-        "Pitch estimate: " + (pitches.length ? pitchMin.toFixed(0) + "–" + pitchMax.toFixed(0) + " Hz across selected frames" : "no stable pitch estimate found")
+        "AUDIO DECODER + FULL-TRACK PITCH/TONE MARK PROCESSOR",
+        "Identified: " + audioBuffer.duration.toFixed(3) + " seconds; sample rate " + sampleRate + " Hz; " + channels + " channel(s); " + sampleCount.toLocaleString() + " decoded sample frames.",
+        "PCM processing: every decoded sample frame scanned once; " + coarse.length + " quarter-second amplitude regions measured.",
+        "Adaptive spectral processing: " + frameCount.toLocaleString() + " FFT windows; fast-changing blocks use 4,096-sample windows with 1,024-sample hops, normal blocks use 8,192/2,048, and stable blocks use 16,384/4,096. Actual mode counts: " + JSON.stringify(modeCounts) + ".",
+        "Pitch/tone processing: " + pitchFrameCount.toLocaleString() + " frames produced frequency peaks; " + completedNotes.length.toLocaleString() + " adjacent pitch marks were combined into time segments.",
+        "Average RMS amplitude: " + rmsAverage.toFixed(6) + "; maximum peak: " + globalPeak.toFixed(6) + "; near-silent sample proportion: " + (silentFrames / sampleCount * 100).toFixed(2) + "%.",
+        "Measured spectral energy share: low <250 Hz " + (totalLow / bandTotal * 100).toFixed(1) + "%; mid 250–2000 Hz " + (totalMid / bandTotal * 100).toFixed(1) + "%; high >2000 Hz " + (totalHigh / bandTotal * 100).toFixed(1) + "%.",
+        "PITCH/TONE MARKS (equal-tempered nearest-note labels are estimates from spectral peaks; some peaks may be harmonics):"
     ];
-    if (events.length) {
-        lines.push("Notable measured changes:");
-        events.forEach(item => lines.push("- " + formatSeconds(item.time) + ": RMS " + item.rms.toFixed(5) + ", peak " + item.peak.toFixed(5) + ", spectral centroid " + item.centroid.toFixed(0) + " Hz, spectral flux " + item.flux.toFixed(4) + "."));
-    } else {
-        lines.push("No standout amplitude/frequency-change events crossed the current reporting thresholds.");
-    }
-    lines.push(
-        "Speech transcription is performed separately by the local Whisper-tiny model; it is not used as the audio analyzer.",
-        "Limitations: DSP measurements do not establish the exact source of a sound. Whisper can mishear speech, omit background activity, or hallucinate words over music/noise. Treat its transcript as a separate best-effort layer, not a replacement for the waveform and frequency analysis."
-    );
+    pitchMarksForAI.slice(0, 220).forEach(mark => lines.push(
+        "- " + formatSeconds(mark.start) + "–" + formatSeconds(mark.end) + ": " + mark.note + " (~" + mark.averageFrequencyHz.toFixed(2) + " Hz; " + (mark.averageCentsOffset >= 0 ? "+" : "") + mark.averageCentsOffset.toFixed(1) + " cents; relative strength " + (mark.averageStrength * 100).toFixed(1) + "%; " + mark.toneProfile + ")."
+    ));
+    if (completedNotes.length > pitchMarksForAI.length) lines.push("Additional pitch/tone marks retained in local structured report: " + (completedNotes.length - pitchMarksForAI.length) + ".");
+    lines.push("Tone profiles describe measured spectral structure (harmonic/noise balance and frequency weighting); they do not identify instruments, sound sources or emotions.");
+
     return {
         kind: "audio",
-        processor: "Browser LocalAudioEngine (full PCM scan + adaptive FFT/spectral flux/ZCR/autocorrelation + local Whisper transcription)",
+        processor: "Browser LocalAudioEngine (full PCM scan + overlapping FFT frequency peaks + pitch/timbre marking + adjacent-mark grouping)",
         summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
-        metadata: { duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels, sampleFramesScanned: sampleCount, coarseRegions: coarse.length, analysisFrames: results.length, detailedFrames: detailedCount, processingMs: Math.round(performance.now() - startedAt) },
-        measurements: {
-            duration: audioBuffer.duration,
-            sampleRate: sampleRate,
-            channels: channels,
-            sampleFramesScanned: sampleCount,
-            coarseRegions: coarse.length,
-            analysisFrames: results.length,
-            detailedFrames: detailedCount,
-            averageRms: Math.sqrt(allSampleSquares / Math.max(1, sampleCount)),
-            maximumPeak: globalPeak,
-            frequencyBandEnergyShare: {
-                low: totalLow / totalBandEnergy,
-                mid: totalMid / totalBandEnergy,
-                high: totalHigh / totalBandEnergy
-            },
-            pitchRangeHz: pitches.length ? { min: pitchMin, max: pitchMax, count: pitches.length } : null,
-            detectedChangeEvents: events.map(item => ({ time: item.time, rms: item.rms, peak: item.peak, centroidHz: item.centroid, spectralFlux: item.flux, pitchHz: item.pitch, highDetail: item.detailed }))
+        metadata: {
+            duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels,
+            sampleFramesScanned: sampleCount, coarseRegions: coarse.length,
+            analysisFrames: frameCount, pitchFrames: pitchFrameCount,
+            analysisModes: modeCounts,
+            pitchToneMarkCount: completedNotes.length, pitchToneMarksReported: pitchMarksForAI.length,
+            processingMs: Math.round(performance.now() - startedAt)
         },
-        timeline: results.filter((_, index) => index % 2 === 0).slice(0, 240).map(item => ({ time: item.time, rms: item.rms, peak: item.peak, centroidHz: item.centroid, lowEnergy: item.low, midEnergy: item.mid, highEnergy: item.high, zeroCrossingRate: item.zcr, flux: item.flux, pitchHz: item.pitch, detailed: item.detailed }))
+        measurements: {
+            duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels,
+            sampleFramesScanned: sampleCount, coarseRegions: coarse.length,
+            analysisFrames: frameCount, pitchFrames: pitchFrameCount,
+            analysisModes: modeCounts,
+            averageRms: rmsAverage, maximumPeak: globalPeak,
+            nearSilentSampleFrames: silentFrames,
+            frequencyBandEnergyShare: { low: totalLow / bandTotal, mid: totalMid / bandTotal, high: totalHigh / bandTotal },
+            pitchToneMarkCount: completedNotes.length,
+            pitchToneMarks: pitchMarksForAI,
+            pitchToneMarksOmitted: Math.max(0, completedNotes.length - pitchMarksForAI.length)
+        },
+        timeline: timelineForAI
     };
 }
 
@@ -2052,7 +2408,8 @@ async function analyzeAudioFileLocally(file, onProgress) {
     const context = getMediaAnalysisAudioContext();
     const arrayBuffer = await file.arrayBuffer();
     const decoded = await context.decodeAudioData(arrayBuffer.slice(0));
-    onProgress("Audio decoded: " + decoded.length.toLocaleString() + " sample frames. Beginning full-track DSP analysis...");
+    onProgress("STEP 1/4 — IDENTIFY: decoded audio is " + decoded.duration.toFixed(2) + " seconds, " + decoded.sampleRate + " Hz, " + decoded.numberOfChannels + " channel(s), " + decoded.length.toLocaleString() + " sample frames.");
+    onProgress("STEP 2/4 — PROCESS: beginning full-track PCM and overlapping FFT analysis...");
     const analysis = await analyzeAudioBufferLocally(decoded, onProgress);
     onProgress("Starting the separate local speech-transcription pass...");
     let transcript;
@@ -2191,6 +2548,7 @@ async function analyzeVideoAudioTrack(video, onProgress) {
         }
         video.pause();
         let transcript = { status: "unavailable", reason: "This browser does not support local audio recording for this video track.", transcript: "", chunks: [] };
+        let acoustic = null;
         if (recorder) {
             const stopped = new Promise(resolve => recorder.addEventListener("stop", resolve, { once: true }));
             recorder.stop();
@@ -2199,7 +2557,10 @@ async function analyzeVideoAudioTrack(video, onProgress) {
             if (capturedBlob.size) {
                 onProgress("Decoding the locally captured video audio track for transcription...");
                 const decodedAudio = await context.decodeAudioData((await capturedBlob.arrayBuffer()).slice(0));
-                onProgress("Running the same local Whisper transcription pass on the synchronized video audio track...");
+                onProgress("Running the full LocalAudioEngine on the MP4 audio track: PCM scan, FFT pitch marks and tone segmentation...");
+                try { acoustic = await analyzeAudioBufferLocally(decodedAudio, onProgress); }
+                catch (error) { acoustic = { measurements: {}, timeline: [], summary: "Local MP4 audio DSP failed: " + (error.message || String(error)) }; }
+                onProgress("Running the separate local Whisper transcription pass on the decoded MP4 audio...");
                 try { transcript = await transcribeDecodedAudioLocally(decodedAudio, onProgress); }
                 catch (error) { transcript = { status: "unavailable", reason: error.message || String(error), transcript: "", chunks: [] }; }
             } else {
@@ -2209,11 +2570,14 @@ async function analyzeVideoAudioTrack(video, onProgress) {
         onProgress(transcript.status === "completed"
             ? "Video audio analysis and local transcription completed; aligning transcript/audio timestamps with video frames..."
             : "Video audio signal analysis completed; local transcription unavailable: " + (transcript.reason || transcript.status));
-        const averageRms = samples.length ? samples.reduce((sum, item) => sum + item.rms, 0) / samples.length : 0;
-        const active = samples.filter(item => item.rms > Math.max(0.00015, averageRms * 1.35)).slice(0, 20);
+        const dspSamples = acoustic && Array.isArray(acoustic.timeline) ? acoustic.timeline : [];
+        const synchronizedSamples = dspSamples.length ? dspSamples : samples;
+        const averageRms = synchronizedSamples.length ? synchronizedSamples.reduce((sum, item) => sum + Number(item.rms || 0), 0) / synchronizedSamples.length : 0;
+        const active = synchronizedSamples.filter(item => item.rms > Math.max(0.00015, averageRms * 1.35)).slice(0, 20);
         const lines = [
             "Video audio track: " + (samples.length ? "decoded and scanned during real-time playback" : "no samples captured") + ".",
-            "Audio analysis windows: " + samples.length + "; average RMS: " + averageRms.toFixed(5) + ".",
+            "Real-time audio monitor samples: " + samples.length + "; full-track DSP FFT windows: " + Number(acoustic && acoustic.metadata && acoustic.metadata.analysisFrames || 0) + "; combined pitch/tone marks: " + Number(acoustic && acoustic.measurements && acoustic.measurements.pitchToneMarkCount || 0) + "; average RMS: " + averageRms.toFixed(5) + ".",
+            acoustic && acoustic.summary ? acoustic.summary : "Full-track MP4 audio DSP data unavailable.",
             "Local speech transcription: " + (transcript.status === "completed" ? transcript.transcript : "not produced (" + (transcript.reason || transcript.status || "unavailable") + ").")
         ];
         if (transcript.chunks && transcript.chunks.length) {
@@ -2226,7 +2590,14 @@ async function analyzeVideoAudioTrack(video, onProgress) {
         } else {
             lines.push("No clear audio activity was measured; the video may be silent or have no audio track.");
         }
-        return { summary: lines.join("\n"), samples: samples, transcript: transcript };
+        const dspTimeline = synchronizedSamples.map(item => ({
+            time: Number(item.time || 0), rms: Number(item.rms || 0), peak: Number(item.peak || 0),
+            centroidHz: Number(item.centroidHz || item.spectralCentroidHz || 0),
+            lowEnergy: Number(item.lowEnergy || 0), midEnergy: Number(item.midEnergy || 0), highEnergy: Number(item.highEnergy || 0),
+            toneProfile: String(item.toneProfile || ""),
+            pitchMarks: Array.isArray(item.pitchMarks) ? item.pitchMarks : []
+        }));
+        return { summary: lines.join("\n"), samples: dspTimeline, transcript: transcript, acoustic: acoustic, measurements: acoustic ? acoustic.measurements : {} };
     } catch (error) {
         try { video.pause(); } catch (_) {}
         return { summary: "Video audio analysis was unavailable in this browser: " + (error.message || String(error)), samples: [], warning: true, transcript: { status: "unavailable", reason: error.message || String(error) } };
@@ -2257,9 +2628,10 @@ async function analyzeVideoFileLocally(file, onProgress) {
         const duration = video.duration;
         const originalWidth = video.videoWidth;
         const originalHeight = video.videoHeight;
+        onProgress("STEP 1/4 — IDENTIFY: MP4 video is " + duration.toFixed(2) + " seconds at " + originalWidth + " × " + originalHeight + " pixels; locating its audio track...");
         // Sample up to 120 points across the full timeline, at least 1 second apart.
-        // Each sampled frame is decoded, scanned pixel-by-pixel, and sent through
-        // the local object detector; this is not a metadata-only or timer pass.
+        // Each sampled frame is decoded, scanned pixel-by-pixel and segmented into
+        // coordinate-connected colour regions; this is not a metadata-only pass.
         const frameInterval = Math.max(1, duration / 120);
         const frameTimes = [];
         for (let t = 0; t < duration; t += frameInterval) frameTimes.push(t);
@@ -2275,8 +2647,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < frameTimes.length; index++) {
             await seekVideoTo(video, frameTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = await analyzeImageCanvas(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail));
-            const detections = await detectObjectsLocally(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail));
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail), { maxRegionRecords: 120, minReportedRegionPixels: 2, regionMapCharLimit: 0 });
+            const detections = [];
             const colour = features.averageColour;
             const colourChange = previousColour
                 ? Math.sqrt(colour.reduce((sum, value, i) => sum + Math.pow(value - previousColour[i], 2), 0))
@@ -2290,12 +2662,15 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 averageColour: colour,
                 colourChange: colourChange,
                 brightnessChange: brightnessChange,
-                detections: detections
+                detections: detections,
+                colorRegions: features.regions,
+                colorPalette: features.palette.slice(0, 48),
+                regionCount: features.colorSegmentation.regionCount
             });
             previousBrightness = features.meanBrightness;
             previousColour = colour;
             if (index % 6 === 0 || index === frameTimes.length - 1) {
-                onProgress("Decoded and analyzed video frame " + (index + 1) + " of " + frameTimes.length + " (" + formatSeconds(frameTimes[index]) + "); inspected " + features.totalPixels.toLocaleString() + " frame pixels and ran " + detections.length + " object detections...");
+                onProgress("Decoded and analyzed video frame " + (index + 1) + " of " + frameTimes.length + " (" + formatSeconds(frameTimes[index]) + "); inspected " + features.totalPixels.toLocaleString() + " frame pixels and identified " + features.colorSegmentation.regionCount.toLocaleString() + " connected colour regions...");
                 await mediaYield();
             }
         }
@@ -2317,8 +2692,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < extraTimes.length; index++) {
             await seekVideoTo(video, extraTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail));
-            const detections = await detectObjectsLocally(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail));
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail), { maxRegionRecords: 120, minReportedRegionPixels: 2, regionMapCharLimit: 0 });
+            const detections = [];
             frames.push({
                 time: extraTimes[index],
                 brightness: features.meanBrightness,
@@ -2328,6 +2703,9 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 colourChange: 0,
                 brightnessChange: 0,
                 detections: detections,
+                colorRegions: features.regions,
+                colorPalette: features.palette.slice(0, 48),
+                regionCount: features.colorSegmentation.regionCount,
                 refined: true
             });
             if (index % 6 === 0 || index === extraTimes.length - 1) {
@@ -2351,8 +2729,9 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 visualChange: frame.colourChange,
                 brightness: frame.brightness,
                 edgeChange: frame.edgeChange,
-                detectedObjects: (frame.detections || []).map(item => ({ label: item.label, score: item.score, box: item.box || null })),
-                audio: nearestAudio ? { rms: nearestAudio.rms, peak: nearestAudio.peak, centroidHz: nearestAudio.centroidHz, lowEnergy: nearestAudio.lowEnergy, midEnergy: nearestAudio.midEnergy, highEnergy: nearestAudio.highEnergy } : null,
+                audio: nearestAudio ? { rms: nearestAudio.rms, peak: nearestAudio.peak, centroidHz: nearestAudio.centroidHz || nearestAudio.spectralCentroidHz, lowEnergy: nearestAudio.lowEnergy || (nearestAudio.frequencyBandShare && nearestAudio.frequencyBandShare.low), midEnergy: nearestAudio.midEnergy || (nearestAudio.frequencyBandShare && nearestAudio.frequencyBandShare.mid), highEnergy: nearestAudio.highEnergy || (nearestAudio.frequencyBandShare && nearestAudio.frequencyBandShare.high), toneProfile: nearestAudio.toneProfile || "", pitchMarks: nearestAudio.pitchMarks || [] } : null,
+                colorRegions: (frame.colorRegions || []).slice(0, 30),
+                colorRegionCount: Number(frame.regionCount || 0),
                 matchingSpeech: matchingSpeech,
                 refinedFrame: Boolean(frame.refined)
             };
@@ -2362,19 +2741,19 @@ async function analyzeVideoFileLocally(file, onProgress) {
             "Container file: " + file.name + ".",
             "Duration: " + duration.toFixed(2) + " seconds; original dimensions: " + originalWidth + " × " + originalHeight + ".",
             "Decoded " + frames.length + " sampled frames. Base interval was approximately " + frameInterval.toFixed(2) + " seconds, with up to 24 extra midpoint samples around large measured visual changes. This is adaptive sampling, not an inspection of every encoded frame.",
-            "Each sampled frame was scanned pixel-by-pixel and passed through the local YOLOS-tiny object detector. Object labels are model predictions, not guaranteed facts.",
+            "Each sampled frame was scanned pixel-by-pixel and segmented into connected colour regions with measured HEX shades and coordinate bounds.",
             audio.summary,
             "SYNCHRONIZED TIMELINE (visual frame paired with nearest audio measurement):"
         ];
         timeline.slice(0, 90).forEach(item => lines.push(
-            "- " + formatSeconds(item.time) + ": detected objects [" + (item.detectedObjects || []).map(object => object.label + " (" + (Number(object.score || 0) * 100).toFixed(0) + "%)").join(", ") + "], visual colour change " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ", nearby audio RMS " + (item.audio ? Number(item.audio.rms || 0).toFixed(5) : "not captured") + "."
+            "- " + formatSeconds(item.time) + ": " + Number(item.colorRegionCount || 0) + " connected colour regions; visual colour change " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ", nearby audio RMS " + (item.audio ? Number(item.audio.rms || 0).toFixed(5) : "not captured") + "."
         ));
-        lines.push("Limitations: The object detector only recognizes its trained object categories; it does not reliably understand actions, relationships, intent, or all scene context. Video transcription depends on the browser being able to record and decode its own local audio stream. No media is sent to Gemini or a remote transcription service.");
+        lines.push("Limitations: Only sampled frames are decoded, not every encoded frame. This stage does not run an object-recognition model; colour regions describe pixel structure and do not by themselves identify objects or actions. The audio engine measures frequency peaks and tone properties; possible harmonics are not guaranteed to be separate played notes. No media is sent to Gemini or a remote transcription service.");
         return {
             kind: "video",
             processor: "Browser VideoEngine (HTMLMediaElement + LocalVisionEngine + Web Audio API)",
             summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
-            metadata: { duration: duration, width: originalWidth, height: originalHeight, frameSamples: frames.length, audioSamples: audio.samples.length, objectDetections: frames.reduce((sum, frame) => sum + (frame.detections || []).length, 0), processingMs: Math.round(performance.now() - startedAt) },
+            metadata: { duration: duration, width: originalWidth, height: originalHeight, frameSamples: frames.length, audioSamples: audio.samples.length, processingMs: Math.round(performance.now() - startedAt) },
             measurements: {
                 duration: duration,
                 width: originalWidth,
@@ -2382,9 +2761,11 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 baseFrameIntervalSeconds: frameInterval,
                 framesAnalyzed: frames.length,
                 refinedFrames: frames.filter(frame => frame.refined).length,
-                detections: frames.reduce((all, frame) => all.concat((frame.detections || []).map(item => ({ time: frame.time, label: item.label, score: item.score, box: item.box || null }))), []),
+                    frameColourRegions: frames.map(frame => ({ time: frame.time, regionCount: frame.regionCount || 0, regions: (frame.colorRegions || []).slice(0, 30), palette: (frame.colorPalette || []).slice(0, 20) })),
                 audioWindowCount: audio.samples.length,
                 audioAverageRms: audio.samples.length ? audio.samples.reduce((sum, item) => sum + item.rms, 0) / audio.samples.length : null,
+                audioPitchToneMarkCount: Number(audio.measurements && audio.measurements.pitchToneMarkCount || 0),
+                audioPitchToneMarks: audio.measurements && audio.measurements.pitchToneMarks ? audio.measurements.pitchToneMarks.slice(0, 600) : [],
                 audioTranscript: audio.transcript || { status: "unavailable", reason: "No video audio transcript was produced.", chunks: [] }
             },
             transcription: audio.transcript || { status: "unavailable", reason: "No video audio transcript was produced.", chunks: [] },
@@ -2604,66 +2985,92 @@ function translateImageMeasurements(result, fileName, onProgress) {
     const observations = [];
     const predictions = [];
     const interpretations = [];
+    const segmentation = m.colorSegmentation || {};
+    const regions = Array.isArray(m.regions) ? m.regions : [];
+    const palette = Array.isArray(m.palette) ? m.palette : [];
     const width = Number(m.width || 0), height = Number(m.height || 0);
-    onProgress("Translating image measurements: dimensions, pixel statistics and spatial layout...");
-    if (width && height) observations.push("The decoded image is " + width + " × " + height + " pixels.");
-    if (Number.isFinite(m.pixelsScanned)) observations.push("The image analyzer inspected " + Number(m.pixelsScanned).toLocaleString() + " visible pixels in its working-resolution image.");
-    if (Number.isFinite(m.meanBrightness)) {
-        const brightness = m.meanBrightness < 70 ? "overall dark" : (m.meanBrightness > 185 ? "overall bright" : "in a middle brightness range");
-        observations.push("Measured average brightness is " + m.meanBrightness.toFixed(1) + "/255, so the sampled image is " + brightness + ".");
+    const analysisWidth = Number(m.analysisWidth || width || 1);
+    const analysisHeight = Number(m.analysisHeight || height || 1);
+    const scaleX = width / Math.max(1, analysisWidth);
+    const scaleY = height / Math.max(1, analysisHeight);
+
+    onProgress("STEP 3/4 — Translating image regions: converting every reported connected component into coordinates, pixel area and measured HEX colour...");
+    if (width && height) observations.push("STEP 1 — IDENTIFY: decoded image dimensions are " + width + " × " + height + " pixels (" + (width * height).toLocaleString() + " coordinate positions).");
+    observations.push("STEP 2 — PROCESS: " + Number(segmentation.regionCount || 0).toLocaleString() + " connected regions were formed by 4-neighbour coordinate matching. Diagonal-only contact does not join components.");
+    observations.push("Colour matching mode: " + String(segmentation.matchingMode || segmentation.method || "unknown") + ". Flat-colour/pixel-art images use exact RGB equality when the sampled palette is small; high-colour images use fine near-colour buckets to manage camera/compression variation. Each component receives its measured six-digit HEX colour.");
+    observations.push("Pixels assigned: " + Number(segmentation.pixelsAssignedToRegions || m.pixelsScanned || 0).toLocaleString() + "; visible pixels: " + Number(segmentation.visiblePixels || m.pixelsScanned || 0).toLocaleString() + "; transparent pixels: " + Number(m.transparentPixels || 0).toLocaleString() + ".");
+    observations.push("Connected-region catalogue: " + regions.length + " component records included; " + Number(segmentation.omittedRegionCount || 0) + " smaller/remaining region records were not expanded in the AI report.");
+    observations.push("Average image colour: " + String(m.averageColourHex || "unavailable") + "; mean brightness: " + Number(m.meanBrightness || 0).toFixed(2) + "/255; contrast deviation: " + Number(m.contrast || 0).toFixed(2) + ".");
+
+    const regionLines = [];
+    const regionRecords = [];
+    for (let i = 0; i < regions.length; i++) {
+        const region = regions[i];
+        const bounds = region.bounds || {};
+        const record = {
+            id: Number(region.id),
+            hex: String(region.hex || "#000000"),
+            paletteHex: String(region.paletteHex || "#000000"),
+            pixelCount: Number(region.pixels || 0),
+            percentOfVisiblePixels: Number(region.percent || 0),
+            analysisX: Number(bounds.x || 0), analysisY: Number(bounds.y || 0),
+            analysisWidth: Number(bounds.width || 0), analysisHeight: Number(bounds.height || 0),
+            x: Math.round(Number(bounds.x || 0) * scaleX), y: Math.round(Number(bounds.y || 0) * scaleY),
+            width: Math.round(Number(bounds.width || 0) * scaleX), height: Math.round(Number(bounds.height || 0) * scaleY),
+            centroid: region.centroid ? { x: Number(region.centroid.x) * scaleX, y: Number(region.centroid.y) * scaleY } : null
+        };
+        regionRecords.push(record);
+        regionLines.push("R" + record.id + " | HEX " + record.hex + " (bucket " + record.paletteHex + ") | " + record.pixelCount + " px | x=" + record.x + ",y=" + record.y + ",w=" + record.width + ",h=" + record.height + ".");
+        if (i % 100 === 0) onProgress("STEP 3/4 — Translating connected colour regions: " + (i + 1) + "/" + regions.length + "; assigned each region a six-digit HEX shade and coordinate bounds.");
     }
-    if (Number.isFinite(m.contrast)) observations.push("Measured brightness variation (standard deviation) is " + m.contrast.toFixed(1) + ".");
-    if (Number.isFinite(m.edgeChange)) observations.push("Average neighbouring-pixel luminance change is " + m.edgeChange.toFixed(1) + "; this is a texture/edge measurement, not an object count.");
-    if (Array.isArray(m.dominantColours) && m.dominantColours.length) observations.push("Dominant coarse colour groups: " + m.dominantColours.join("; ") + ".");
-    const detections = Array.isArray(m.detections) ? m.detections : [];
-    for (let i = 0; i < detections.length; i++) {
-        const item = detections[i];
-        const position = mediaPositionFromBox(item.box, width, height);
-        predictions.push({
-            type: "object_detection_prediction",
-            label: String(item.label || "unknown"),
-            confidence: Number(item.score || 0),
-            position: position,
-            boundingBox: item.box || null,
-            wording: "The local detector predicts a " + String(item.label || "unknown object") + " in the " + position + " (confidence " + (Number(item.score || 0) * 100).toFixed(1) + "%)."
-        });
-        if (i % 8 === 0) {
-            onProgress("Translating image layout: described " + (i + 1) + " / " + detections.length + " object detections...");
-        }
-    }
-    if (predictions.length) {
-        const groups = {};
-        predictions.forEach(item => { groups[item.label] = (groups[item.label] || 0) + 1; });
-        interpretations.push("The detector returned " + predictions.length + " object predictions across " + Object.keys(groups).length + " label categories. These are model predictions, not verified object identities.");
-    } else {
-        interpretations.push("The detector returned no object predictions above its configured confidence threshold. This does not prove the image contains no objects.");
-    }
-    const detectedText = Array.isArray(m.detectedText) ? m.detectedText : [];
-    if (detectedText.length) observations.push("On-device text detector candidates (unverified): " + detectedText.join(" | "));
-    else observations.push("No readable OCR text was returned by the available on-device text detector.");
-    onProgress("Image translation complete: observations and detector predictions are now separated.");
+
+    const paletteLines = palette.slice(0, 180).map((colour, index) =>
+        "P" + (index + 1) + " | bucket " + colour.paletteHex + " | measured average " + colour.averageExactHex + " | " + colour.pixels + " pixels | " + colour.connectedComponents + " connected component(s)."
+    );
+    if (palette.length) observations.push("The palette contains " + Number(segmentation.paletteColorCount || palette.length) + " matched RGB shade buckets; the " + paletteLines.length + " most common are listed below.");
+
+    const mapText = segmentation.pixelRegionMapRLE
+        ? "Coordinate map (each row y contains x+runLength=regionID entries): " + segmentation.pixelRegionMapRLE
+        : "A complete per-row region-ID map was not included in the AI text payload because it exceeded its configured size budget. The component catalogue and colour palette above are the translated data available to the AI.";
+    if (Number(segmentation.omittedRegionCount || 0) > 0) interpretations.push("The image contained more connected components than were expanded individually in the report. The largest listed components and the dominant shade palette are available; the report explicitly identifies the omitted count.");
+    interpretations.push("Each listed region is a set of pixels connected horizontally or vertically and matched to the same RGB key. In exact-RGB mode, its HEX is the exact source colour; in near-colour mode, its HEX is the rounded average of the original 8-bit RGB values inside that component.");
+    interpretations.push("A HEX value such as #FFFFFF represents white. Nearby shades receive distinct measured HEX averages, so light grey, white and darker grey are not treated as identical unless their quantized matching bucket is the same.");
+
     const lines = [
-        "TRANSLATED IMAGE REPORT",
-        "Source: " + (fileName || "uploaded image") + ".",
-        "OBSERVED / MEASURED FACTS:",
-        ...observations.map(item => "- " + item),
-        "LOCAL MODEL PREDICTIONS (uncertain):",
-        ...(predictions.length ? predictions.map(item => "- " + item.wording) : ["- No object labels were produced."]),
-        "CAUTIOUS INTERPRETATION:",
-        ...interpretations.map(item => "- " + item),
-        "BOUNDARIES: Pixel colour/brightness/edge measurements are objective calculations on the decoded image. YOLOS labels are learned-model predictions. The available OCR is browser-dependent. These results do not establish actions, intent, identity or a complete scene description."
+        "TRANSLATED IMAGE PIXEL/REGION REPORT",
+        "SOURCE: " + (fileName || "uploaded image"),
+        "STEP 1 — IDENTIFY DIMENSIONS:", ...observations.slice(0, 6).map(text => "- " + text),
+        "STEP 2 — CONNECTED COLOUR PROCESSING:",
+        "- " + String(segmentation.method || "4-connected flood fill by RGB colour bucket"),
+        "- Coordinate origin is top-left; x increases to the right and y increases down.",
+        "STEP 3 — REGION-TO-COLOUR TRANSLATION:",
+        "Working analysis dimensions: " + analysisWidth + " × " + analysisHeight + "; coordinates below are converted to original image dimensions where available.",
+        "REGION RECORD FORMAT: region ID | exact average HEX | matching bucket HEX | pixel count | original-image x,y,width,height.",
+        ...regionLines.slice(0, 120),
+        "DOMINANT COLOUR PALETTE:", ...paletteLines.slice(0, 80),
+        mapText,
+        "CAUTIOUS INTERPRETATION:", ...interpretations.map(item => "- " + item),
+        "BOUNDARY: HEX values describe measured pixels and connected colour regions. They do not by themselves identify what an object or scene represents."
     ];
+    onProgress("STEP 3/4 — Image translation finished: " + regionRecords.length + " stored component records and " + paletteLines.length + " palette entries converted to readable coordinates and HEX colours; full region count " + Number(segmentation.regionCount || 0) + ".");
     return {
-        version: "1.0",
-        kind: "image",
+        version: "2.0", kind: "image",
         observations: observations,
         predictions: predictions,
         interpretations: interpretations,
         transcript: null,
         timeline: [],
-        sourceMeasurements: m,
-        translationStats: { observationCount: observations.length, predictionCount: predictions.length, interpretationCount: interpretations.length },
-        reportText: lines.join("\n")
+        sourceMeasurements: {
+            width: width, height: height,
+            totalPixels: Number(m.totalPixels || width * height),
+            transparentPixels: Number(m.transparentPixels || 0),
+            averageColourHex: m.averageColourHex || "",
+            segmentation: segmentation,
+            regions: regionRecords,
+            palette: palette
+        },
+        translationStats: { regionRecordsTranslated: regionRecords.length, paletteEntriesTranslated: paletteLines.length, regionCount: Number(segmentation.regionCount || 0) },
+        reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
     };
 }
 
@@ -2672,7 +3079,7 @@ function translateAudioMeasurements(result, onProgress) {
     const observations = [];
     const predictions = [];
     const interpretations = [];
-    onProgress("Translating audio measurements: amplitude, frequency balance and pitch...");
+    onProgress("STEP 3/4 — Translating audio measurements: combining adjacent pitch, frequency and tone marks into timestamped segments...");
     if (Number.isFinite(m.duration)) observations.push("Decoded audio duration: " + Number(m.duration).toFixed(2) + " seconds.");
     if (Number.isFinite(m.sampleFramesScanned)) observations.push("The PCM analyzer inspected " + Number(m.sampleFramesScanned).toLocaleString() + " sample frames at " + Number(m.sampleRate || 0) + " Hz.");
     if (Number.isFinite(m.averageRms)) observations.push("Average RMS amplitude is " + Number(m.averageRms).toFixed(5) + " (" + describeAmplitudeLevel(m.averageRms) + ").");
@@ -2688,21 +3095,31 @@ function translateAudioMeasurements(result, onProgress) {
         observations.push("Detailed FFT windows measured frequency-band energy shares of " + bands.map(item => item.name + " " + (item.value * 100).toFixed(1) + "%").join(", ") + ".");
         interpretations.push("The largest measured band-energy share is " + bands[0].name + ". This describes frequency distribution; it does not identify the physical sound source.");
     }
-    if (m.pitchRangeHz && Number.isFinite(m.pitchRangeHz.min) && Number.isFinite(m.pitchRangeHz.max)) {
-        observations.push("Autocorrelation returned selected-frame pitch estimates from " + m.pitchRangeHz.min.toFixed(1) + " to " + m.pitchRangeHz.max.toFixed(1) + " Hz across " + Number(m.pitchRangeHz.count || 0) + " frames.");
-    } else {
-        observations.push("No stable fundamental-pitch range was detected in the selected analysis frames. This is not proof that the recording has no pitched content.");
-    }
+    observations.push("Adaptive full-track FFT pitch marking changes detail by measured signal stability: fast-changing regions use shorter windows and more frequent marks; stable regions use longer windows for finer frequency resolution. Local spectral peaks are grouped into timestamped note/tone segments. A peak can be a harmonic or overtone rather than a separately played note.");
+    if (m.analysisModes) observations.push("Adaptive window-mode counts: " + JSON.stringify(m.analysisModes) + ".");
+    observations.push("Combined pitch/tone segments: " + Number(m.pitchToneMarkCount || 0) + "; analyzed FFT frames: " + Number(m.analysisFrames || 0) + "; frames containing peaks: " + Number(m.pitchFrames || 0) + ".");
     const timeline = Array.isArray(result.timeline) ? result.timeline : [];
-    const events = Array.isArray(m.detectedChangeEvents) ? m.detectedChangeEvents : [];
-    events.forEach((event, index) => {
-        predictions.push({
-            type: "acoustic_event_description",
-            time: Number(event.time),
-            description: "Measured change at " + formatSeconds(event.time) + ": " + describeAmplitudeLevel(event.rms) + ", spectral centroid " + Number(event.centroidHz || 0).toFixed(0) + " Hz, spectral flux " + Number(event.spectralFlux || 0).toFixed(4) + "."
+    const events = [];
+    const pitchToneMarks = Array.isArray(m.pitchToneMarks) ? m.pitchToneMarks : [];
+    if (pitchToneMarks.length) {
+        observations.push("The signal processor combined adjacent matching frequency peaks into " + Number(m.pitchToneMarkCount || pitchToneMarks.length) + " time-based pitch/tone marks. Each mark has an estimated note label, frequency, cents offset, relative strength, RMS level and measured spectral tone profile.");
+        pitchToneMarks.slice(0, 1200).forEach((mark, index) => {
+            predictions.push({
+                type: "spectral_pitch_tone_mark",
+                note: String(mark.note || "unknown"), midi: Number(mark.midi),
+                start: Number(mark.start), end: Number(mark.end),
+                frequencyHz: Number(mark.averageFrequencyHz || 0),
+                centsOffset: Number(mark.averageCentsOffset || 0),
+                strength: Number(mark.averageStrength || 0),
+                toneProfile: String(mark.toneProfile || "unclassified"),
+                wording: formatSeconds(mark.start) + "–" + formatSeconds(mark.end) + ": " + String(mark.note || "frequency mark") + " near " + Number(mark.averageFrequencyHz || 0).toFixed(2) + " Hz, " + (Number(mark.averageCentsOffset || 0) >= 0 ? "+" : "") + Number(mark.averageCentsOffset || 0).toFixed(1) + " cents, " + String(mark.toneProfile || "tone unclassified") + "."
+            });
+            if (index % 100 === 0 || index === pitchToneMarks.length - 1) onProgress("STEP 3/4 — Translating pitch/tone marks: " + (index + 1) + "/" + Math.min(1200, pitchToneMarks.length) + " note segments converted to timestamped descriptions...");
         });
-        if (index % 6 === 0) onProgress("Translating acoustic events: " + (index + 1) + " / " + events.length + " measured changes...");
-    });
+        if (Number(m.pitchToneMarkCount || 0) > pitchToneMarks.length) interpretations.push("There were " + Number(m.pitchToneMarkCount) + " combined pitch marks; " + (Number(m.pitchToneMarkCount) - pitchToneMarks.length) + " additional marks were not retained by the analysis record.");
+    } else {
+        observations.push("No stable spectral peaks passed the pitch-mark threshold in the analyzed frames.");
+    }
     const transcript = result.transcription || m.transcription || null;
     const chunks = transcript && Array.isArray(transcript.chunks) ? transcript.chunks : [];
     const transcriptText = transcript && transcript.status === "completed" ? String(transcript.transcript || "") : "";
@@ -2711,19 +3128,22 @@ function translateAudioMeasurements(result, onProgress) {
     const transcriptLines = transcriptText
         ? chunks.slice(0, 120).map(chunk => "- " + (Number.isFinite(chunk.start) ? formatSeconds(chunk.start) : "time unknown") + "–" + (Number.isFinite(chunk.end) ? formatSeconds(chunk.end) : "time unknown") + ": " + chunk.text)
         : ["- No transcript produced: " + String(transcript && transcript.reason || "local speech model did not return speech text")];
-    const sampledTimeline = timeline.slice(0, 100).map(point => ({
-        time: Number(point.time), rms: Number(point.rms), centroidHz: Number(point.centroidHz),
-        spectralFlux: Number(point.flux), pitchHz: Number(point.pitchHz),
-        highDetail: Boolean(point.detailed), peak: Number(point.peak),
-        frequencyEnergy: { low: Number(point.lowEnergy), mid: Number(point.midEnergy), high: Number(point.highEnergy) }
+    const sampledTimeline = timeline.slice(0, 360).map(point => ({
+        time: Number(point.time), start: Number(point.start), end: Number(point.end),
+        rms: Number(point.rms), peak: Number(point.peak), centroidHz: Number(point.centroidHz),
+        spectralFlux: Number(point.spectralFlux), spectralFlatness: Number(point.spectralFlatness),
+        toneProfile: String(point.toneProfile || ""),
+        detailMode: String(point.detailMode || ""), windowSizeSamples: Number(point.windowSizeSamples || 0), hopSamples: Number(point.hopSamples || 0),
+        pitchMarks: Array.isArray(point.pitchMarks) ? point.pitchMarks.slice(0, 5) : [],
+        frequencyBandShare: point.frequencyBandShare || null
     }));
-    onProgress("Audio translation complete: DSP evidence, time-based events and speech hypotheses are separated.");
+    onProgress("STEP 3/4 — Audio translation complete: frequency peaks have been grouped into timestamped pitch/tone segments and separated from transcription hypotheses.");
     const lines = [
         "TRANSLATED AUDIO REPORT",
         "OBSERVED / MEASURED SIGNAL FACTS:",
         ...observations.map(item => "- " + item),
-        "TIME-BASED ACOUSTIC EVENT DESCRIPTIONS (not source identification):",
-        ...(predictions.length ? predictions.map(item => "- " + item.description) : ["- No standout acoustic change events crossed the analyzer's reporting thresholds."]),
+        "TIME-BASED PITCH/TONE MARKS (nearest equal-tempered note labels for spectral peaks; harmonics may appear as separate candidates):",
+        ...(predictions.length ? predictions.map(item => "- " + (item.wording || item.description || JSON.stringify(item))) : ["- No pitch/tone marks were generated."]),
         "SEPARATE SPEECH-RECOGNITION OUTPUT:",
         ...transcriptLines,
         "CAUTIOUS INTERPRETATION:",
@@ -2731,11 +3151,12 @@ function translateAudioMeasurements(result, onProgress) {
         "BOUNDARIES: RMS, FFT, spectral flux, zero-crossing and pitch are signal measurements. They cannot by themselves identify a dog, person, vehicle, instrument, emotion or exact event. Transcript text is supplementary and is not used as a replacement for audio analysis."
     ];
     return {
-        version: "1.0", kind: "audio", observations: observations,
+        version: "2.0", kind: "audio", observations: observations,
         predictions: predictions, interpretations: interpretations,
         transcript: transcript ? { status: transcript.status, model: transcript.model || "", text: transcriptText, chunks: chunks.slice(0, 120), reason: transcript.reason || "" } : null,
         timeline: sampledTimeline, sourceMeasurements: m,
-        translationStats: { observationCount: observations.length, acousticEventCount: predictions.length, transcriptChunks: chunks.length },
+        pitchToneMarks: pitchToneMarks.slice(0, 1200),
+        translationStats: { observationCount: observations.length, pitchToneMarksTranslated: Math.min(1200, pitchToneMarks.length), acousticEventCount: events.length, fftTimelinePointsTranslated: sampledTimeline.length, transcriptChunks: chunks.length },
         reportText: lines.join("\n")
     };
 }
@@ -2748,36 +3169,48 @@ function translateVideoMeasurements(result, onProgress) {
     const sourceTimeline = Array.isArray(result.timeline) ? result.timeline : [];
     const transcript = result.transcription || m.audioTranscript || null;
     const speechChunks = transcript && Array.isArray(transcript.chunks) ? transcript.chunks : [];
-    onProgress("Translating video timeline: matching frame observations, object predictions and nearby audio measurements...");
+    const audioPitchToneMarks = Array.isArray(m.audioPitchToneMarks) ? m.audioPitchToneMarks : [];
+    onProgress("STEP 3/4 — Translating video timeline: matching connected frame colour regions with timestamped audio pitch/tone segments and transcript hypotheses...");
     observations.push("Decoded video duration: " + Number(m.duration || 0).toFixed(2) + " seconds; frame dimensions " + Number(m.width || 0) + " × " + Number(m.height || 0) + ".");
     observations.push("Analyzed " + Number(m.framesAnalyzed || sourceTimeline.length) + " video frames, including " + Number(m.refinedFrames || 0) + " extra frames sampled around measured visual changes.");
-    observations.push("Captured " + Number(m.audioWindowCount || 0) + " audio-analysis windows while the video played.");
+    observations.push("Captured " + Number(m.audioWindowCount || 0) + " full-track audio analysis windows while the video played.");
+    observations.push("The video audio engine generated " + Number(m.audioPitchToneMarkCount || audioPitchToneMarks.length) + " combined pitch/tone segments from the decoded audio track.");
     const timeline = [];
+    audioPitchToneMarks.slice(0, 320).forEach((mark, index) => {
+        predictions.push({
+            type: "video_audio_pitch_tone_segment",
+            time: Number(mark.start),
+            description: "Audio at " + formatSeconds(mark.start) + "–" + formatSeconds(mark.end) + ": " + String(mark.note || "frequency mark") + " near " + Number(mark.averageFrequencyHz || 0).toFixed(2) + " Hz, " + (Number(mark.averageCentsOffset || 0) >= 0 ? "+" : "") + Number(mark.averageCentsOffset || 0).toFixed(1) + " cents, " + String(mark.toneProfile || "tone unclassified") + "."
+        });
+        if (index % 80 === 0) onProgress("STEP 3/4 — Translating MP4 audio pitch/tone segments: " + (index + 1) + "/" + Math.min(320, audioPitchToneMarks.length) + ".");
+    });
     for (let index = 0; index < sourceTimeline.length; index++) {
         const item = sourceTimeline[index];
         const time = Number(item.time || 0);
-        const objects = Array.isArray(item.detectedObjects) ? item.detectedObjects : [];
         const audio = item.audio || null;
         const speech = Array.isArray(item.matchingSpeech) ? item.matchingSpeech : speechChunks.filter(chunk => Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && time >= chunk.start - 0.35 && time <= chunk.end + 0.35);
-        const objectText = objects.length
-            ? objects.map(object => String(object.label || "unknown") + " (detector confidence " + (Number(object.score || 0) * 100).toFixed(1) + "%)").join(", ")
-            : "no objects detected above threshold";
+        const colorRegions = Array.isArray(item.colorRegions) ? item.colorRegions : [];
+        const colorText = colorRegions.slice(0, 8).map(region => "R" + region.id + " " + region.hex + " at x=" + region.bounds.x + ",y=" + region.bounds.y + " (" + region.pixels + " px)").join("; ");
+        const pitchMarks = audio && Array.isArray(audio.pitchMarks) ? audio.pitchMarks : [];
+        const pitchText = pitchMarks.slice(0, 4).map(mark => mark.note + " " + Number(mark.frequencyHz || 0).toFixed(1) + "Hz").join(", ");
         const speechText = speech.map(chunk => String(chunk.text || "").trim()).filter(Boolean).join(" / ");
         const record = {
             time: time,
             visualChangeScore: Number(item.visualChange || 0),
             brightness: Number(item.brightness || 0),
             edgeChange: Number(item.edgeChange || 0),
-            objectPredictions: objects,
             audioMeasurements: audio,
-            speechTextNearTimestamp: speechText || ""
+            speechTextNearTimestamp: speechText || "",
+            colorRegions: colorRegions.slice(0, 30),
+            audioPitchMarks: pitchMarks.slice(0, 8)
         };
         timeline.push(record);
         predictions.push({
             type: "synchronized_timeline_observation",
             time: time,
-            description: "At " + formatSeconds(time) + ", frame analysis returned " + objectText + "; visual-change score " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ". " +
-                (audio ? "Nearest audio sample: RMS " + Number(audio.rms || 0).toFixed(5) + ", peak " + Number(audio.peak || 0).toFixed(5) + ", spectral centroid " + Number(audio.centroidHz || 0).toFixed(0) + " Hz. " : "No nearby audio sample was captured. ") +
+            description: "At " + formatSeconds(time) + ", frame regions: " + (colorText || "no expanded colour regions") + "; " + colorRegions.length + " region records included from " + Number(item.colorRegionCount || colorRegions.length) + " detected connected colour regions. " +
+                "Visual-change score " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ". " +
+                (audio ? "Nearest audio sample: RMS " + Number(audio.rms || 0).toFixed(5) + ", centroid " + Number(audio.centroidHz || 0).toFixed(0) + " Hz, tone profile " + String(audio.toneProfile || "not classified") + (pitchText ? ", pitch marks " + pitchText : "") + ". " : "No nearby audio sample was captured. ") +
                 (speechText ? "Overlapping transcript hypothesis: “" + speechText + "”." : "No timestamped speech chunk overlapped this frame sample.")
         });
         if (index % 8 === 0 || index === sourceTimeline.length - 1) {
@@ -2796,10 +3229,10 @@ function translateVideoMeasurements(result, onProgress) {
         ...predictions.map(item => "- " + item.description),
         "CAUTIOUS INTERPRETATION:",
         ...interpretations.map(item => "- " + item),
-        "BOUNDARIES: Only sampled frames were analyzed, not every encoded frame. Object names are detector predictions; audio RMS/peak/centroid are signal measurements; transcripts are recognition hypotheses. Timestamp proximity is not proof of causation or action."
+        "BOUNDARIES: Only sampled frames were analyzed, not every encoded frame. This pipeline reports connected pixel-colour regions rather than object-recognition labels; audio RMS/peak/centroid are signal measurements; transcripts are recognition hypotheses. Timestamp proximity is not proof of causation or action."
     ];
     return {
-        version: "1.0", kind: "video", observations: observations,
+        version: "2.0", kind: "video", observations: observations,
         predictions: predictions, interpretations: interpretations,
         transcript: transcript ? { status: transcript.status, model: transcript.model || "", text: transcript.transcript || "", chunks: speechChunks.slice(0, 120), reason: transcript.reason || "" } : null,
         timeline: timeline.slice(0, 90),
@@ -2809,9 +3242,11 @@ function translateVideoMeasurements(result, onProgress) {
             refinedFrames: Number(m.refinedFrames || 0),
             audioWindowCount: Number(m.audioWindowCount || 0),
             audioAverageRms: Number(m.audioAverageRms || 0),
-            totalObjectPredictions: Array.isArray(m.detections) ? m.detections.length : 0
+            audioPitchToneMarkCount: Number(m.audioPitchToneMarkCount || audioPitchToneMarks.length),
+            audioPitchToneMarks: audioPitchToneMarks.slice(0, 320),
+            frameColourRegions: Array.isArray(m.frameColourRegions) ? m.frameColourRegions.slice(0, 60) : []
         },
-        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, transcriptChunks: speechChunks.length },
+        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, videoAudioPitchToneMarksTranslated: Math.min(320, audioPitchToneMarks.length), transcriptChunks: speechChunks.length },
         reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
     };
 }
@@ -2848,7 +3283,7 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
                 throw new Error("The original file could not be verified in local IndexedDB. Please remove and attach it again.");
             }
             progressTracker.complete("Original media confirmed in local storage: " + item.name, "Verified " + formatFileSize(sourceRecord.sizeBytes) + " of original file data in IndexedDB. The original bytes remain on this device.");
-            progressTracker.update("Decoding and analyzing " + item.kind + ": " + item.name, "Opening the verified original file and starting the media-specific processing engine.");
+            progressTracker.update("STEP 1 — Identify and decode " + item.kind + ": " + item.name, "Reading native dimensions or audio track properties before any interpretation.");
             if (item.kind === "image") result = await analyzeImageFileLocally(sourceRecord.blob, onProgress);
             else if (item.kind === "audio") result = await analyzeAudioFileLocally(sourceRecord.blob, onProgress);
             else result = await analyzeVideoFileLocally(sourceRecord.blob, onProgress);
@@ -2858,7 +3293,7 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
             throw new Error(item.name + " was not fully processed. " + message);
         }
 
-        progressTracker.update("Translating measured results for " + item.name, "Running the deterministic Media Translator. It converts raw measurements and timestamps into evidence statements, model predictions, cautious interpretations and a structured record.");
+        progressTracker.update("STEP 3 — Translate processed data for " + item.name, "Converting connected pixel regions into exact measured HEX colour records, or combining pitch/frequency/tone marks into timestamped audio segments.");
         let translated;
         try {
             translated = await translateMediaAnalysis(result, item.name, detail => progressTracker.detail(detail));
@@ -2883,7 +3318,7 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
         reports[item.id] = report;
         memories.push(report);
 
-        progressTracker.update("Saving translated media memory for " + item.name, "Writing the translated report, structured evidence, timeline, transcript reference and original-file ID to IndexedDB.");
+        progressTracker.update("Saving processed and translated media memory for " + item.name, "Writing dimensions, connected colour-region/pitch-tone records, timeline, transcript reference and original-file ID to IndexedDB.");
         let saved = false;
         let saveError = "";
         try {
@@ -4212,7 +4647,7 @@ async function handleSendOnce() {
         );
 
         if (Object.keys(clientMediaReports).length || mediaMemoryContext) {
-            updateRequestProgress("Sending translated media evidence", "Packing the structured report, observation/prediction separation, timestamps and relevant previous media memories into the personal AI context.");
+            updateRequestProgress("STEP 4 — Handing translated media data to your personal AI", "Sending the connected pixel-region/HEX catalogue or pitch/tone timeline, the measurements, timestamps and relevant previous media memories.");
         }
         updateRequestProgress("Personal AI interpreting the request", "The selected personal model is receiving the user's question together with the translated evidence. Waiting for the actual model response.");
         const data = await apiRequest({
@@ -4258,7 +4693,15 @@ async function handleSendOnce() {
         if (mediaProgress) {
             const savedLabel = data.memorySaved ? "Cloud conversation memory saved." : (data.memoryWarning || "Cloud conversation-memory save was not confirmed.");
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
-            mediaProgress.complete("Answer received and displayed", reportLabel + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
+            const handoffCoverage = (data.attachmentInfo || []).map(info => {
+                const parts = [];
+                if (Number.isFinite(info.imageRegionRecordsAvailable)) parts.push("image regions " + Number(info.imageRegionRecordsIncluded || 0) + "/" + info.imageRegionRecordsAvailable + " handed off");
+                if (Number.isFinite(info.audioPitchToneMarksAvailable)) parts.push("pitch/tone marks " + Number(info.audioPitchToneMarksIncluded || 0) + "/" + info.audioPitchToneMarksAvailable + " handed off");
+                if (Number.isFinite(info.timelinePointsAvailable)) parts.push("timeline points " + Number(info.timelinePointsIncluded || 0) + "/" + info.timelinePointsAvailable + " handed off");
+                if (Number.isFinite(info.videoFrameRecordsAvailable)) parts.push("video frame records " + Number(info.videoFrameRecordsIncluded || 0) + "/" + info.videoFrameRecordsAvailable + " handed off");
+                return parts.length ? info.name + ": " + parts.join(", ") : "";
+            }).filter(Boolean).join("; ");
+            mediaProgress.complete("Answer received and displayed", reportLabel + (handoffCoverage ? " Handoff coverage: " + handoffCoverage + "." : "") + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
         } else {
             loadingMessage.remove();
         }
