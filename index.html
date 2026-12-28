@@ -4678,17 +4678,24 @@ async function handleSendOnce() {
         if (data.training) updateTrainingDisplay(data.training);
 
         if (data.allModelsFailed) {
-            if (mediaProgress) mediaProgress.fail("AI model unavailable", "Media analysis finished, but no selected/fallback model returned an answer.");
-            else loadingMessage.remove();
             const names = getFailedNames(data);
-            const failureMessage =
-                "ALL AVAILABLE AI MODELS FAILED.\n\n" +
-                (names.length ? "Unavailable models:\n" + names.join("\n") + "\n\n" : "") +
-                "No AI response could be generated. Failed models are disabled until 12:00 AM Toronto time.";
+            const reasons = Array.isArray(data.failedAttempts)
+                ? data.failedAttempts.map(item => getModelLabel(item.model) + ": " + String(item.reason || "Unknown error")).join("\n")
+                : String(data.failureSummary || "No provider error details were returned.");
+            const isRealOutage = data.modelsActuallyUnavailable === true;
+            const heading = isRealOutage ? "MODEL ENDPOINTS UNAVAILABLE" : "MODEL REQUEST FAILED — NOT CONFIRMED OFFLINE";
+            const failureMessage = heading + "\n\n" +
+                (names.length ? "Attempted models: " + names.join(", ") + "\n\n" : "") +
+                "Actual error details:\n" + reasons + "\n\n" +
+                (isRealOutage
+                    ? "The attempted endpoints reported temporary connection/service failures."
+                    : "The selected model may still be online. This request may have been rejected because of input size, configuration, or another request-specific error.");
+            if (mediaProgress) mediaProgress.fail(isRealOutage ? "Model endpoints unavailable" : "Model rejected or failed this request", failureMessage);
+            else loadingMessage.remove();
             appendMessage("assistant", "⚠️ " + failureMessage);
-            reportAppError("All AI models failed", failureMessage, true);
-            activeModelLabel.innerText = "No available AI models";
-            setStatus("All models unavailable", "text-red-400");
+            reportAppError(isRealOutage ? "Model endpoints unavailable" : "Model request failed", failureMessage, true);
+            activeModelLabel.innerText = isRealOutage ? "Model endpoints unavailable" : getModelLabel(selectedModel) + " — request failed";
+            setStatus(isRealOutage ? "Model endpoint unavailable" : "AI request failed", isRealOutage ? "text-red-400" : "text-yellow-400");
             messages.pop();
             return;
         }
