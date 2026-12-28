@@ -1150,7 +1150,7 @@ function fileToBase64(file) {
 // Original image/audio/video files are kept in IndexedDB on this device,
 // not uploaded to Google Drive. IndexedDB stores binary Blobs without base64 inflation.
 const LOCAL_MEDIA_DB_NAME = "AIHubLocalMediaDatabase";
-const LOCAL_MEDIA_DB_VERSION = 1;
+const LOCAL_MEDIA_DB_VERSION = 2;
 let localMediaDatabasePromise = null;
 
 function openLocalMediaDatabase() {
@@ -1161,6 +1161,7 @@ function openLocalMediaDatabase() {
         request.onupgradeneeded = () => {
             const db = request.result;
             if (!db.objectStoreNames.contains("mediaFiles")) db.createObjectStore("mediaFiles", { keyPath: "id" });
+            if (!db.objectStoreNames.contains("mediaReports")) db.createObjectStore("mediaReports", { keyPath: "attachmentId" });
         };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error || new Error("Could not open local media storage."));
@@ -1378,7 +1379,7 @@ attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.ta
 // Image/audio/video bytes are decoded in the browser. No Gemini media-analysis
 // request is made. Reports contain measured observations, not guessed labels.
 
-const MEDIA_ANALYSIS_VERSION = "2.0.0";
+const MEDIA_ANALYSIS_VERSION = "3.0.0";
 const MEDIA_MEMORY_KEY = "ai_hub_media_memory_v1";
 const MEDIA_MEMORY_MAX_RECORDS = 30;
 const MEDIA_REPORT_MAX_CHARS = 14000;
@@ -1745,6 +1746,22 @@ async function analyzeImageFileLocally(file, onProgress) {
                 analysisWidth: features.width, analysisHeight: features.height,
                 pixelsScanned: features.sampleCount, totalDecodedPixels: features.totalPixels,
                 detections: detections.length, processingMs: Math.round(performance.now() - startedAt)
+            },
+            measurements: {
+                width: originalWidth, height: originalHeight,
+                analysisWidth: features.width, analysisHeight: features.height,
+                pixelsScanned: features.sampleCount, totalPixels: features.totalPixels,
+                transparentPixels: features.transparentPixels,
+                averageColour: features.averageColour,
+                meanBrightness: features.meanBrightness,
+                contrast: features.contrast,
+                edgeChange: features.edgeChange,
+                dominantColours: features.dominantColours,
+                darkestTiles: features.darkestTiles,
+                brightestTiles: features.brightestTiles,
+                detections: detections,
+                detectedText: detectedText,
+                textStatus: textStatus
             }
         };
     } finally {
@@ -2007,7 +2024,25 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
         processor: "Browser LocalAudioEngine (full PCM scan + adaptive FFT/spectral flux/ZCR/autocorrelation + local Whisper transcription)",
         summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
         metadata: { duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels, sampleFramesScanned: sampleCount, coarseRegions: coarse.length, analysisFrames: results.length, detailedFrames: detailedCount, processingMs: Math.round(performance.now() - startedAt) },
-        timeline: results.filter((_, index) => index % 2 === 0).slice(0, 240).map(item => ({ time: item.time, rms: item.rms, centroidHz: item.centroid, flux: item.flux, pitchHz: item.pitch, detailed: item.detailed }))
+        measurements: {
+            duration: audioBuffer.duration,
+            sampleRate: sampleRate,
+            channels: channels,
+            sampleFramesScanned: sampleCount,
+            coarseRegions: coarse.length,
+            analysisFrames: results.length,
+            detailedFrames: detailedCount,
+            averageRms: Math.sqrt(allSampleSquares / Math.max(1, sampleCount)),
+            maximumPeak: globalPeak,
+            frequencyBandEnergyShare: {
+                low: totalLow / totalBandEnergy,
+                mid: totalMid / totalBandEnergy,
+                high: totalHigh / totalBandEnergy
+            },
+            pitchRangeHz: pitches.length ? { min: pitchMin, max: pitchMax, count: pitches.length } : null,
+            detectedChangeEvents: events.map(item => ({ time: item.time, rms: item.rms, peak: item.peak, centroidHz: item.centroid, spectralFlux: item.flux, pitchHz: item.pitch, highDetail: item.detailed }))
+        },
+        timeline: results.filter((_, index) => index % 2 === 0).slice(0, 240).map(item => ({ time: item.time, rms: item.rms, peak: item.peak, centroidHz: item.centroid, lowEnergy: item.low, midEnergy: item.mid, highEnergy: item.high, zeroCrossingRate: item.zcr, flux: item.flux, pitchHz: item.pitch, detailed: item.detailed }))
     };
 }
 
@@ -2042,6 +2077,15 @@ async function analyzeAudioFileLocally(file, onProgress) {
     }
     analysis.summary = (analysis.summary + "\n\n" + transcriptLines.join("\n") + "\nTotal audio processing time: " + ((performance.now() - startedAt) / 1000).toFixed(2) + " seconds.").slice(0, MEDIA_REPORT_MAX_CHARS);
     analysis.transcription = transcript;
+    analysis.measurements = analysis.measurements || {};
+    analysis.measurements.transcription = {
+        status: transcript.status,
+        model: transcript.model || "",
+        elapsedMs: transcript.elapsedMs || 0,
+        text: transcript.transcript || "",
+        chunks: transcript.chunks || [],
+        reason: transcript.reason || ""
+    };
     analysis.metadata.processingMs = Math.round(performance.now() - startedAt);
     return analysis;
 }
@@ -2299,13 +2343,18 @@ async function analyzeVideoFileLocally(file, onProgress) {
             if (audio.samples.length) {
                 nearestAudio = audio.samples.reduce((best, sample) => !best || Math.abs(sample.time - frame.time) < Math.abs(best.time - frame.time) ? sample : best, null);
             }
+            const matchingSpeech = (audio.transcript && Array.isArray(audio.transcript.chunks) ? audio.transcript.chunks : [])
+                .filter(chunk => Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && frame.time >= chunk.start - 0.35 && frame.time <= chunk.end + 0.35)
+                .map(chunk => ({ start: chunk.start, end: chunk.end, text: chunk.text }));
             return {
                 time: frame.time,
-                visualChange: frame.colourChange.toFixed(1),
-                brightness: frame.brightness.toFixed(1),
-                edgeChange: frame.edgeChange.toFixed(1),
-                detectedObjects: (frame.detections || []).map(item => item.label + " (" + (item.score * 100).toFixed(0) + "%)"),
-                audioRms: nearestAudio ? nearestAudio.rms.toFixed(5) : "not captured"
+                visualChange: frame.colourChange,
+                brightness: frame.brightness,
+                edgeChange: frame.edgeChange,
+                detectedObjects: (frame.detections || []).map(item => ({ label: item.label, score: item.score, box: item.box || null })),
+                audio: nearestAudio ? { rms: nearestAudio.rms, peak: nearestAudio.peak, centroidHz: nearestAudio.centroidHz, lowEnergy: nearestAudio.lowEnergy, midEnergy: nearestAudio.midEnergy, highEnergy: nearestAudio.highEnergy } : null,
+                matchingSpeech: matchingSpeech,
+                refinedFrame: Boolean(frame.refined)
             };
         });
         const lines = [
@@ -2318,7 +2367,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
             "SYNCHRONIZED TIMELINE (visual frame paired with nearest audio measurement):"
         ];
         timeline.slice(0, 90).forEach(item => lines.push(
-            "- " + formatSeconds(item.time) + ": detected objects [" + (item.detectedObjects || []).join(", ") + "], visual colour change " + item.visualChange + ", brightness " + item.brightness + ", edge-change score " + item.edgeChange + ", nearby audio RMS " + item.audioRms + "."
+            "- " + formatSeconds(item.time) + ": detected objects [" + (item.detectedObjects || []).map(object => object.label + " (" + (Number(object.score || 0) * 100).toFixed(0) + "%)").join(", ") + "], visual colour change " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ", nearby audio RMS " + (item.audio ? Number(item.audio.rms || 0).toFixed(5) : "not captured") + "."
         ));
         lines.push("Limitations: The object detector only recognizes its trained object categories; it does not reliably understand actions, relationships, intent, or all scene context. Video transcription depends on the browser being able to record and decode its own local audio stream. No media is sent to Gemini or a remote transcription service.");
         return {
@@ -2326,6 +2375,19 @@ async function analyzeVideoFileLocally(file, onProgress) {
             processor: "Browser VideoEngine (HTMLMediaElement + LocalVisionEngine + Web Audio API)",
             summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
             metadata: { duration: duration, width: originalWidth, height: originalHeight, frameSamples: frames.length, audioSamples: audio.samples.length, objectDetections: frames.reduce((sum, frame) => sum + (frame.detections || []).length, 0), processingMs: Math.round(performance.now() - startedAt) },
+            measurements: {
+                duration: duration,
+                width: originalWidth,
+                height: originalHeight,
+                baseFrameIntervalSeconds: frameInterval,
+                framesAnalyzed: frames.length,
+                refinedFrames: frames.filter(frame => frame.refined).length,
+                detections: frames.reduce((all, frame) => all.concat((frame.detections || []).map(item => ({ time: frame.time, label: item.label, score: item.score, box: item.box || null }))), []),
+                audioWindowCount: audio.samples.length,
+                audioAverageRms: audio.samples.length ? audio.samples.reduce((sum, item) => sum + item.rms, 0) / audio.samples.length : null,
+                audioTranscript: audio.transcript || { status: "unavailable", reason: "No video audio transcript was produced.", chunks: [] }
+            },
+            transcription: audio.transcript || { status: "unavailable", reason: "No video audio transcript was produced.", chunks: [] },
             timeline: timeline.slice(0, 90)
         };
     } finally {
@@ -2336,46 +2398,128 @@ async function analyzeVideoFileLocally(file, onProgress) {
     }
 }
 
-function readMediaMemory() {
+async function readMediaMemory() {
     try {
-        const value = JSON.parse(localStorage.getItem(MEDIA_MEMORY_KEY) || "[]");
-        return Array.isArray(value) ? value : [];
-    } catch (error) { return []; }
-}
-
-function saveMediaMemoryRecord(record) {
-    const records = readMediaMemory().filter(item => item && item.attachmentId !== record.attachmentId);
-    records.unshift({ ...record, savedAt: Date.now() });
-    let limited = records.slice(0, MEDIA_MEMORY_MAX_RECORDS);
-    let chars = limited.reduce((sum, item) => sum + String(item.reportText || "").length, 0);
-    while (limited.length > 1 && chars > 220000) {
-        const removed = limited.pop();
-        chars -= String(removed.reportText || "").length;
-    }
-    try {
-        localStorage.setItem(MEDIA_MEMORY_KEY, JSON.stringify(limited));
-        return true;
+        const db = await openLocalMediaDatabase();
+        const idbRecords = await new Promise((resolve, reject) => {
+            const tx = db.transaction("mediaReports", "readonly");
+            const request = tx.objectStore("mediaReports").getAll();
+            request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result : []);
+            request.onerror = () => reject(request.error || new Error("Could not read local media reports."));
+        });
+        if (idbRecords.length) return idbRecords;
+        // One-time migration from the first media-memory version, which used localStorage.
+        try {
+            const legacy = JSON.parse(localStorage.getItem(MEDIA_MEMORY_KEY) || "[]");
+            if (Array.isArray(legacy) && legacy.length) {
+                await new Promise((resolve, reject) => {
+                    const tx = db.transaction("mediaReports", "readwrite");
+                    const store = tx.objectStore("mediaReports");
+                    legacy.slice(0, MEDIA_MEMORY_MAX_RECORDS).forEach(item => {
+                        if (item && item.attachmentId && item.reportText) {
+                            store.put({ ...item, translationVersion: item.translationVersion || "legacy", sourceStoredLocally: Boolean(item.sourceStoredLocally) });
+                        }
+                    });
+                    tx.oncomplete = resolve;
+                    tx.onerror = () => reject(tx.error || new Error("Could not migrate earlier media memory."));
+                });
+                return await new Promise((resolve, reject) => {
+                    const tx = db.transaction("mediaReports", "readonly");
+                    const request = tx.objectStore("mediaReports").getAll();
+                    request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result : []);
+                    request.onerror = () => reject(request.error || new Error("Could not verify migrated media reports."));
+                });
+            }
+        } catch (migrationError) {
+            console.warn("Legacy media memory migration was not completed:", migrationError);
+        }
+        return [];
     } catch (error) {
-        console.warn("Media memory could not be saved locally:", error);
-        return false;
+        // Migrate/read the earlier localStorage archive if IndexedDB reports are unavailable.
+        try {
+            const old = JSON.parse(localStorage.getItem(MEDIA_MEMORY_KEY) || "[]");
+            return Array.isArray(old) ? old : [];
+        } catch (_) { return []; }
     }
 }
 
-function findRelevantMediaMemory(query, excludedAttachmentIds = []) {
+async function saveMediaMemoryRecord(record) {
+    const db = await openLocalMediaDatabase();
+    const completeRecord = {
+        ...record,
+        savedAt: Date.now(),
+        sourceStoredLocally: Boolean(record.sourceStoredLocally),
+        translationVersion: record.translationVersion || "1.0"
+    };
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaReports", "readwrite");
+        const store = tx.objectStore("mediaReports");
+        const allRequest = store.getAll();
+        allRequest.onsuccess = () => {
+            const existing = Array.isArray(allRequest.result) ? allRequest.result : [];
+            const keep = existing.filter(item => item.attachmentId !== completeRecord.attachmentId)
+                .sort((a, b) => Number(b.savedAt || 0) - Number(a.savedAt || 0));
+            const permittedIds = new Set([completeRecord.attachmentId, ...keep.slice(0, MEDIA_MEMORY_MAX_RECORDS - 1).map(item => item.attachmentId)]);
+            existing.forEach(item => { if (!permittedIds.has(item.attachmentId)) store.delete(item.attachmentId); });
+            store.put(completeRecord);
+        };
+        allRequest.onerror = () => reject(allRequest.error || new Error("Could not inspect media memory before saving."));
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Could not save translated media memory."));
+        tx.onabort = () => reject(tx.error || new Error("Media memory save was aborted."));
+    });
+    const verify = await new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaReports", "readonly");
+        const request = tx.objectStore("mediaReports").get(completeRecord.attachmentId);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error || new Error("Could not verify the saved media report."));
+    });
+    return Boolean(verify && verify.attachmentId === completeRecord.attachmentId && verify.reportText === completeRecord.reportText && verify.translationVersion === completeRecord.translationVersion);
+}
+
+function scoreMediaMemoryRecord(record, tokens) {
+    const structured = record.structuredReport || {};
+    const indexedText = [
+        record.name, record.kind, record.reportText,
+        JSON.stringify(record.keywords || []),
+        JSON.stringify(structured.observations || []),
+        JSON.stringify(structured.predictions || []),
+        JSON.stringify(structured.transcript || "")
+    ].join(" ").toLowerCase();
+    let score = 0;
+    tokens.forEach(token => { if (indexedText.includes(token)) score += token.length >= 7 ? 2 : 1; });
+    const queryTokens = new Set(tokens);
+    const fileNameTokens = (String(record.name || "").toLowerCase().match(/[a-z0-9]{3,}/g) || []);
+    fileNameTokens.forEach(token => { if (queryTokens.has(token)) score += 3; });
+    return score;
+}
+
+async function retrieveRelevantMediaMemory(query, excludedAttachmentIds = []) {
     const excluded = new Set(excludedAttachmentIds);
-    const records = readMediaMemory().filter(item => item && item.reportText && !excluded.has(item.attachmentId));
-    if (!records.length) return "";
-    const words = String(query || "").toLowerCase().match(/[a-z0-9]{3,}/g) || [];
-    const uniqueWords = [...new Set(words)].filter(word => !["what", "when", "where", "which", "that", "this", "with", "from", "about", "have", "does", "can", "could", "would", "please", "picture", "image", "video", "audio", "file", "again"].includes(word));
-    const ranked = records.map((record, index) => {
-        const text = (record.name + " " + record.reportText).toLowerCase();
-        const score = uniqueWords.reduce((sum, word) => sum + (text.includes(word) ? 1 : 0), 0);
-        return { record, score, index };
-    }).sort((a, b) => b.score - a.score || a.index - b.index).slice(0, 2);
-    return ranked.map(item =>
-        "PREVIOUS MEDIA: " + item.record.name + " (" + item.record.kind + ", analyzed " + new Date(item.record.savedAt || Date.now()).toLocaleString() + ")\n" +
-        String(item.record.reportText || "").slice(0, 9000)
-    ).join("\n\n---\n\n").slice(0, 18000);
+    const records = (await readMediaMemory())
+        .filter(item => item && item.attachmentId && item.reportText && !excluded.has(item.attachmentId))
+        .sort((a, b) => Number(b.savedAt || 0) - Number(a.savedAt || 0));
+    if (!records.length) return { context: "", records: [], checked: 0 };
+    const stopWords = new Set(["what", "when", "where", "which", "that", "this", "with", "from", "about", "have", "does", "can", "could", "would", "please", "picture", "image", "video", "audio", "file", "again", "show", "tell", "remember", "previous", "earlier", "same", "it", "they", "them", "one"]);
+    const tokens = [...new Set((String(query || "").toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(token => !stopWords.has(token)))];
+    const ranked = records.map((record, index) => ({ record, score: scoreMediaMemoryRecord(record, tokens), index }))
+        .sort((a, b) => b.score - a.score || Number(b.record.savedAt || 0) - Number(a.record.savedAt || 0));
+    const hasReferentialWording = /\b(it|that|those|them|same|previous|earlier|last|before|again|remember|recording|clip|picture|photo|image|video|audio|sound|scene|frame|roof|wall|door|window|background|foreground|left|right|top|bottom|corner|object|person|voice|speaker|music|noise|colour|color|timestamp)\b/i.test(String(query || ""));
+    const chosen = ranked.filter(item => item.score > 0).slice(0, 3);
+    if (!chosen.length && hasReferentialWording) chosen.push(...ranked.slice(0, 1));
+    const context = chosen.map(({ record, score }) => {
+        const timestamp = new Date(record.savedAt || Date.now()).toLocaleString();
+        const structured = record.structuredReport ? "\nStructured translated evidence (JSON):\n" + JSON.stringify(record.structuredReport).slice(0, 5000) : "";
+        return "PREVIOUS MEDIA MEMORY: " + record.name + " (" + record.kind + ", saved " + timestamp + ", relevance score " + score + ")\n" +
+            "Original file reference: " + String(record.attachmentId) + "; original was stored locally: " + Boolean(record.sourceStoredLocally) + ".\n" +
+            String(record.reportText || "").slice(0, 6500) + structured;
+    }).join("\n\n---\n\n").slice(0, 18000);
+    return { context: context, records: chosen.map(item => ({ name: item.record.name, kind: item.record.kind, score: item.score, savedAt: item.record.savedAt })), checked: records.length };
+}
+
+async function findRelevantMediaMemory(query, excludedAttachmentIds = []) {
+    const result = await retrieveRelevantMediaMemory(query, excludedAttachmentIds);
+    return result.context;
 }
 
 function createAssistantProgressTracker(messageWrapper) {
@@ -2437,59 +2581,347 @@ function createAssistantProgressTracker(messageWrapper) {
     };
 }
 
-async function analyzeQueuedMediaLocally(items, progressTracker) {
+function mediaPositionFromBox(box, width, height) {
+    if (!box || !Number.isFinite(Number(box.left)) || !Number.isFinite(Number(box.right))) return "position unavailable";
+    const centerX = (Number(box.left) + Number(box.right)) / 2;
+    const centerY = (Number(box.top) + Number(box.bottom)) / 2;
+    const horizontal = centerX < width * 0.34 ? "left" : (centerX > width * 0.66 ? "right" : "center");
+    const vertical = centerY < height * 0.34 ? "upper" : (centerY > height * 0.66 ? "lower" : "middle");
+    return vertical + "-" + horizontal + " area";
+}
+
+function describeAmplitudeLevel(rms) {
+    const value = Number(rms);
+    if (!Number.isFinite(value)) return "not available";
+    if (value < 0.008) return "very quiet measured amplitude";
+    if (value < 0.035) return "low measured amplitude";
+    if (value < 0.12) return "moderate measured amplitude";
+    return "high measured amplitude";
+}
+
+function translateImageMeasurements(result, fileName, onProgress) {
+    const m = result.measurements || result.metadata || {};
+    const observations = [];
+    const predictions = [];
+    const interpretations = [];
+    const width = Number(m.width || 0), height = Number(m.height || 0);
+    onProgress("Translating image measurements: dimensions, pixel statistics and spatial layout...");
+    if (width && height) observations.push("The decoded image is " + width + " × " + height + " pixels.");
+    if (Number.isFinite(m.pixelsScanned)) observations.push("The image analyzer inspected " + Number(m.pixelsScanned).toLocaleString() + " visible pixels in its working-resolution image.");
+    if (Number.isFinite(m.meanBrightness)) {
+        const brightness = m.meanBrightness < 70 ? "overall dark" : (m.meanBrightness > 185 ? "overall bright" : "in a middle brightness range");
+        observations.push("Measured average brightness is " + m.meanBrightness.toFixed(1) + "/255, so the sampled image is " + brightness + ".");
+    }
+    if (Number.isFinite(m.contrast)) observations.push("Measured brightness variation (standard deviation) is " + m.contrast.toFixed(1) + ".");
+    if (Number.isFinite(m.edgeChange)) observations.push("Average neighbouring-pixel luminance change is " + m.edgeChange.toFixed(1) + "; this is a texture/edge measurement, not an object count.");
+    if (Array.isArray(m.dominantColours) && m.dominantColours.length) observations.push("Dominant coarse colour groups: " + m.dominantColours.join("; ") + ".");
+    const detections = Array.isArray(m.detections) ? m.detections : [];
+    for (let i = 0; i < detections.length; i++) {
+        const item = detections[i];
+        const position = mediaPositionFromBox(item.box, width, height);
+        predictions.push({
+            type: "object_detection_prediction",
+            label: String(item.label || "unknown"),
+            confidence: Number(item.score || 0),
+            position: position,
+            boundingBox: item.box || null,
+            wording: "The local detector predicts a " + String(item.label || "unknown object") + " in the " + position + " (confidence " + (Number(item.score || 0) * 100).toFixed(1) + "%)."
+        });
+        if (i % 8 === 0) {
+            onProgress("Translating image layout: described " + (i + 1) + " / " + detections.length + " object detections...");
+        }
+    }
+    if (predictions.length) {
+        const groups = {};
+        predictions.forEach(item => { groups[item.label] = (groups[item.label] || 0) + 1; });
+        interpretations.push("The detector returned " + predictions.length + " object predictions across " + Object.keys(groups).length + " label categories. These are model predictions, not verified object identities.");
+    } else {
+        interpretations.push("The detector returned no object predictions above its configured confidence threshold. This does not prove the image contains no objects.");
+    }
+    const detectedText = Array.isArray(m.detectedText) ? m.detectedText : [];
+    if (detectedText.length) observations.push("On-device text detector candidates (unverified): " + detectedText.join(" | "));
+    else observations.push("No readable OCR text was returned by the available on-device text detector.");
+    onProgress("Image translation complete: observations and detector predictions are now separated.");
+    const lines = [
+        "TRANSLATED IMAGE REPORT",
+        "Source: " + (fileName || "uploaded image") + ".",
+        "OBSERVED / MEASURED FACTS:",
+        ...observations.map(item => "- " + item),
+        "LOCAL MODEL PREDICTIONS (uncertain):",
+        ...(predictions.length ? predictions.map(item => "- " + item.wording) : ["- No object labels were produced."]),
+        "CAUTIOUS INTERPRETATION:",
+        ...interpretations.map(item => "- " + item),
+        "BOUNDARIES: Pixel colour/brightness/edge measurements are objective calculations on the decoded image. YOLOS labels are learned-model predictions. The available OCR is browser-dependent. These results do not establish actions, intent, identity or a complete scene description."
+    ];
+    return {
+        version: "1.0",
+        kind: "image",
+        observations: observations,
+        predictions: predictions,
+        interpretations: interpretations,
+        transcript: null,
+        timeline: [],
+        sourceMeasurements: m,
+        translationStats: { observationCount: observations.length, predictionCount: predictions.length, interpretationCount: interpretations.length },
+        reportText: lines.join("\n")
+    };
+}
+
+function translateAudioMeasurements(result, onProgress) {
+    const m = result.measurements || result.metadata || {};
+    const observations = [];
+    const predictions = [];
+    const interpretations = [];
+    onProgress("Translating audio measurements: amplitude, frequency balance and pitch...");
+    if (Number.isFinite(m.duration)) observations.push("Decoded audio duration: " + Number(m.duration).toFixed(2) + " seconds.");
+    if (Number.isFinite(m.sampleFramesScanned)) observations.push("The PCM analyzer inspected " + Number(m.sampleFramesScanned).toLocaleString() + " sample frames at " + Number(m.sampleRate || 0) + " Hz.");
+    if (Number.isFinite(m.averageRms)) observations.push("Average RMS amplitude is " + Number(m.averageRms).toFixed(5) + " (" + describeAmplitudeLevel(m.averageRms) + ").");
+    if (Number.isFinite(m.maximumPeak)) observations.push("Maximum absolute sample peak is " + Number(m.maximumPeak).toFixed(5) + ".");
+    const shares = m.frequencyBandEnergyShare || {};
+    const bands = [
+        { name: "low (<250 Hz)", value: Number(shares.low || 0) },
+        { name: "mid (250–2000 Hz)", value: Number(shares.mid || 0) },
+        { name: "high (>2000 Hz)", value: Number(shares.high || 0) }
+    ];
+    if (bands.some(item => item.value > 0)) {
+        bands.sort((a, b) => b.value - a.value);
+        observations.push("Detailed FFT windows measured frequency-band energy shares of " + bands.map(item => item.name + " " + (item.value * 100).toFixed(1) + "%").join(", ") + ".");
+        interpretations.push("The largest measured band-energy share is " + bands[0].name + ". This describes frequency distribution; it does not identify the physical sound source.");
+    }
+    if (m.pitchRangeHz && Number.isFinite(m.pitchRangeHz.min) && Number.isFinite(m.pitchRangeHz.max)) {
+        observations.push("Autocorrelation returned selected-frame pitch estimates from " + m.pitchRangeHz.min.toFixed(1) + " to " + m.pitchRangeHz.max.toFixed(1) + " Hz across " + Number(m.pitchRangeHz.count || 0) + " frames.");
+    } else {
+        observations.push("No stable fundamental-pitch range was detected in the selected analysis frames. This is not proof that the recording has no pitched content.");
+    }
+    const timeline = Array.isArray(result.timeline) ? result.timeline : [];
+    const events = Array.isArray(m.detectedChangeEvents) ? m.detectedChangeEvents : [];
+    events.forEach((event, index) => {
+        predictions.push({
+            type: "acoustic_event_description",
+            time: Number(event.time),
+            description: "Measured change at " + formatSeconds(event.time) + ": " + describeAmplitudeLevel(event.rms) + ", spectral centroid " + Number(event.centroidHz || 0).toFixed(0) + " Hz, spectral flux " + Number(event.spectralFlux || 0).toFixed(4) + "."
+        });
+        if (index % 6 === 0) onProgress("Translating acoustic events: " + (index + 1) + " / " + events.length + " measured changes...");
+    });
+    const transcript = result.transcription || m.transcription || null;
+    const chunks = transcript && Array.isArray(transcript.chunks) ? transcript.chunks : [];
+    const transcriptText = transcript && transcript.status === "completed" ? String(transcript.transcript || "") : "";
+    if (transcriptText) interpretations.push("A separate local Whisper transcription pass returned speech text. It is a recognition hypothesis and may contain omissions or errors; the DSP measurements above were calculated independently.");
+    else interpretations.push("No transcript was available. The acoustic measurements remain usable without transcription.");
+    const transcriptLines = transcriptText
+        ? chunks.slice(0, 120).map(chunk => "- " + (Number.isFinite(chunk.start) ? formatSeconds(chunk.start) : "time unknown") + "–" + (Number.isFinite(chunk.end) ? formatSeconds(chunk.end) : "time unknown") + ": " + chunk.text)
+        : ["- No transcript produced: " + String(transcript && transcript.reason || "local speech model did not return speech text")];
+    const sampledTimeline = timeline.slice(0, 100).map(point => ({
+        time: Number(point.time), rms: Number(point.rms), centroidHz: Number(point.centroidHz),
+        spectralFlux: Number(point.flux), pitchHz: Number(point.pitchHz),
+        highDetail: Boolean(point.detailed), peak: Number(point.peak),
+        frequencyEnergy: { low: Number(point.lowEnergy), mid: Number(point.midEnergy), high: Number(point.highEnergy) }
+    }));
+    onProgress("Audio translation complete: DSP evidence, time-based events and speech hypotheses are separated.");
+    const lines = [
+        "TRANSLATED AUDIO REPORT",
+        "OBSERVED / MEASURED SIGNAL FACTS:",
+        ...observations.map(item => "- " + item),
+        "TIME-BASED ACOUSTIC EVENT DESCRIPTIONS (not source identification):",
+        ...(predictions.length ? predictions.map(item => "- " + item.description) : ["- No standout acoustic change events crossed the analyzer's reporting thresholds."]),
+        "SEPARATE SPEECH-RECOGNITION OUTPUT:",
+        ...transcriptLines,
+        "CAUTIOUS INTERPRETATION:",
+        ...interpretations.map(item => "- " + item),
+        "BOUNDARIES: RMS, FFT, spectral flux, zero-crossing and pitch are signal measurements. They cannot by themselves identify a dog, person, vehicle, instrument, emotion or exact event. Transcript text is supplementary and is not used as a replacement for audio analysis."
+    ];
+    return {
+        version: "1.0", kind: "audio", observations: observations,
+        predictions: predictions, interpretations: interpretations,
+        transcript: transcript ? { status: transcript.status, model: transcript.model || "", text: transcriptText, chunks: chunks.slice(0, 120), reason: transcript.reason || "" } : null,
+        timeline: sampledTimeline, sourceMeasurements: m,
+        translationStats: { observationCount: observations.length, acousticEventCount: predictions.length, transcriptChunks: chunks.length },
+        reportText: lines.join("\n")
+    };
+}
+
+function translateVideoMeasurements(result, onProgress) {
+    const m = result.measurements || result.metadata || {};
+    const observations = [];
+    const predictions = [];
+    const interpretations = [];
+    const sourceTimeline = Array.isArray(result.timeline) ? result.timeline : [];
+    const transcript = result.transcription || m.audioTranscript || null;
+    const speechChunks = transcript && Array.isArray(transcript.chunks) ? transcript.chunks : [];
+    onProgress("Translating video timeline: matching frame observations, object predictions and nearby audio measurements...");
+    observations.push("Decoded video duration: " + Number(m.duration || 0).toFixed(2) + " seconds; frame dimensions " + Number(m.width || 0) + " × " + Number(m.height || 0) + ".");
+    observations.push("Analyzed " + Number(m.framesAnalyzed || sourceTimeline.length) + " video frames, including " + Number(m.refinedFrames || 0) + " extra frames sampled around measured visual changes.");
+    observations.push("Captured " + Number(m.audioWindowCount || 0) + " audio-analysis windows while the video played.");
+    const timeline = [];
+    for (let index = 0; index < sourceTimeline.length; index++) {
+        const item = sourceTimeline[index];
+        const time = Number(item.time || 0);
+        const objects = Array.isArray(item.detectedObjects) ? item.detectedObjects : [];
+        const audio = item.audio || null;
+        const speech = Array.isArray(item.matchingSpeech) ? item.matchingSpeech : speechChunks.filter(chunk => Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && time >= chunk.start - 0.35 && time <= chunk.end + 0.35);
+        const objectText = objects.length
+            ? objects.map(object => String(object.label || "unknown") + " (detector confidence " + (Number(object.score || 0) * 100).toFixed(1) + "%)").join(", ")
+            : "no objects detected above threshold";
+        const speechText = speech.map(chunk => String(chunk.text || "").trim()).filter(Boolean).join(" / ");
+        const record = {
+            time: time,
+            visualChangeScore: Number(item.visualChange || 0),
+            brightness: Number(item.brightness || 0),
+            edgeChange: Number(item.edgeChange || 0),
+            objectPredictions: objects,
+            audioMeasurements: audio,
+            speechTextNearTimestamp: speechText || ""
+        };
+        timeline.push(record);
+        predictions.push({
+            type: "synchronized_timeline_observation",
+            time: time,
+            description: "At " + formatSeconds(time) + ", frame analysis returned " + objectText + "; visual-change score " + Number(item.visualChange || 0).toFixed(1) + ", brightness " + Number(item.brightness || 0).toFixed(1) + ", edge-change score " + Number(item.edgeChange || 0).toFixed(1) + ". " +
+                (audio ? "Nearest audio sample: RMS " + Number(audio.rms || 0).toFixed(5) + ", peak " + Number(audio.peak || 0).toFixed(5) + ", spectral centroid " + Number(audio.centroidHz || 0).toFixed(0) + " Hz. " : "No nearby audio sample was captured. ") +
+                (speechText ? "Overlapping transcript hypothesis: “" + speechText + "”." : "No timestamped speech chunk overlapped this frame sample.")
+        });
+        if (index % 8 === 0 || index === sourceTimeline.length - 1) {
+            onProgress("Translating synchronized video observations: " + (index + 1) + " / " + sourceTimeline.length + " timeline points...");
+        }
+    }
+    if (speechChunks.length) interpretations.push("The video audio track produced " + speechChunks.length + " timestamped transcript chunks. Their timestamps are matched to nearby frame samples only where the intervals overlap.");
+    else interpretations.push("No timestamped speech text was available for the video. Audio signal measurements are still included where captured.");
+    interpretations.push("A nearby sound and visual change occurring at approximately the same timestamp are temporally associated, but that alone does not prove one caused the other.");
+    onProgress("Video translation complete: visual, acoustic and transcript evidence has been placed on one timeline.");
+    const lines = [
+        "TRANSLATED VIDEO REPORT",
+        "OBSERVED / MEASURED FACTS:",
+        ...observations.map(item => "- " + item),
+        "SYNCHRONIZED TIMELINE (measurements and detector predictions):",
+        ...predictions.map(item => "- " + item.description),
+        "CAUTIOUS INTERPRETATION:",
+        ...interpretations.map(item => "- " + item),
+        "BOUNDARIES: Only sampled frames were analyzed, not every encoded frame. Object names are detector predictions; audio RMS/peak/centroid are signal measurements; transcripts are recognition hypotheses. Timestamp proximity is not proof of causation or action."
+    ];
+    return {
+        version: "1.0", kind: "video", observations: observations,
+        predictions: predictions, interpretations: interpretations,
+        transcript: transcript ? { status: transcript.status, model: transcript.model || "", text: transcript.transcript || "", chunks: speechChunks.slice(0, 120), reason: transcript.reason || "" } : null,
+        timeline: timeline.slice(0, 90),
+        sourceMeasurements: {
+            duration: Number(m.duration || 0), width: Number(m.width || 0), height: Number(m.height || 0),
+            framesAnalyzed: Number(m.framesAnalyzed || sourceTimeline.length),
+            refinedFrames: Number(m.refinedFrames || 0),
+            audioWindowCount: Number(m.audioWindowCount || 0),
+            audioAverageRms: Number(m.audioAverageRms || 0),
+            totalObjectPredictions: Array.isArray(m.detections) ? m.detections.length : 0
+        },
+        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, transcriptChunks: speechChunks.length },
+        reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
+    };
+}
+
+async function translateMediaAnalysis(result, fileName, onProgress) {
+    onProgress("Building a structured evidence record for " + fileName + "...");
+    await mediaYield();
+    let structured;
+    if (result.kind === "image") structured = translateImageMeasurements(result, fileName, onProgress);
+    else if (result.kind === "audio") structured = translateAudioMeasurements(result, onProgress);
+    else if (result.kind === "video") structured = translateVideoMeasurements(result, onProgress);
+    else throw new Error("No translator is available for media kind: " + result.kind);
+    structured.fileName = fileName;
+    structured.processor = result.processor || "Browser-local media processor";
+    structured.analysisVersion = MEDIA_ANALYSIS_VERSION;
+    structured.translatedAt = new Date().toISOString();
+    await mediaYield();
+    return structured;
+}
+
+async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = "") {
     const reports = {};
     const memories = [];
     const mediaItems = items.filter(item => ["image", "audio", "video"].includes(item.kind));
     for (let index = 0; index < mediaItems.length; index++) {
         const item = mediaItems[index];
-        const stage = "Analyzing " + item.kind + ": " + item.name;
-        progressTracker.update(stage, "Decoding the original file locally in this browser.");
+        progressTracker.update("Verifying original media storage: " + item.name, "Checking that the original file was actually written to this browser's IndexedDB during attachment upload.");
         const onProgress = detail => progressTracker.detail(detail);
         let result;
         try {
             if (!item.file) throw new Error("The original browser file is no longer available. Remove it and attach it again.");
-            if (item.kind === "image") result = await analyzeImageFileLocally(item.file, onProgress);
-            else if (item.kind === "audio") result = await analyzeAudioFileLocally(item.file, onProgress);
-            else result = await analyzeVideoFileLocally(item.file, onProgress);
+            const sourceRecord = await getLocalMediaFile(item.id);
+            if (!sourceRecord || !sourceRecord.blob || sourceRecord.sizeBytes !== item.sizeBytes) {
+                throw new Error("The original file could not be verified in local IndexedDB. Please remove and attach it again.");
+            }
+            progressTracker.complete("Original media confirmed in local storage: " + item.name, "Verified " + formatFileSize(sourceRecord.sizeBytes) + " of original file data in IndexedDB. The original bytes remain on this device.");
+            progressTracker.update("Decoding and analyzing " + item.kind + ": " + item.name, "Opening the verified original file and starting the media-specific processing engine.");
+            if (item.kind === "image") result = await analyzeImageFileLocally(sourceRecord.blob, onProgress);
+            else if (item.kind === "audio") result = await analyzeAudioFileLocally(sourceRecord.blob, onProgress);
+            else result = await analyzeVideoFileLocally(sourceRecord.blob, onProgress);
         } catch (error) {
             const message = error && error.message ? error.message : String(error);
             progressTracker.fail("Actual media processing failed: " + item.name, message);
             throw new Error(item.name + " was not fully processed. " + message);
         }
 
-        progressTracker.update("Translating measurements for " + item.name, "Converting decoded pixels, signal features and timestamps into a structured report for your text AI.");
+        progressTracker.update("Translating measured results for " + item.name, "Running the deterministic Media Translator. It converts raw measurements and timestamps into evidence statements, model predictions, cautious interpretations and a structured record.");
+        let translated;
+        try {
+            translated = await translateMediaAnalysis(result, item.name, detail => progressTracker.detail(detail));
+        } catch (error) {
+            progressTracker.fail("Media translation failed: " + item.name, error.message || String(error));
+            throw new Error("The media was analyzed, but its results could not be translated: " + (error.message || String(error)));
+        }
         const report = {
             attachmentId: item.id,
             name: item.name,
             kind: item.kind,
             processor: result.processor,
             analysisVersion: MEDIA_ANALYSIS_VERSION,
-            reportText: String(result.summary || "").slice(0, MEDIA_REPORT_MAX_CHARS),
+            translationVersion: translated.version,
+            reportText: translated.reportText,
+            structuredReport: translated,
             metadata: result.metadata || {},
-            timeline: result.timeline || []
+            timeline: translated.timeline || [],
+            transcription: translated.transcript || null,
+            sourceStoredLocally: true
         };
         reports[item.id] = report;
         memories.push(report);
 
-        progressTracker.update("Saving media analysis for " + item.name, "Storing the compact report in this browser's local media memory.");
-        const saved = saveMediaMemoryRecord({
-            attachmentId: item.id,
-            name: item.name,
-            kind: item.kind,
-            conversationId: activeChatId,
-            reportText: report.reportText,
-            metadata: report.metadata,
-            analysisVersion: MEDIA_ANALYSIS_VERSION
-        });
-        progressTracker.complete(
-            "Media report ready: " + item.name,
-            saved ? result.processor + "; report saved. Actual work: " + JSON.stringify(result.metadata || {}) : result.processor + "; analysis completed, but browser storage did not confirm saving the report. Actual work: " + JSON.stringify(result.metadata || {})
-        );
+        progressTracker.update("Saving translated media memory for " + item.name, "Writing the translated report, structured evidence, timeline, transcript reference and original-file ID to IndexedDB.");
+        let saved = false;
+        let saveError = "";
+        try {
+            saved = await saveMediaMemoryRecord({
+                attachmentId: item.id,
+                name: item.name,
+                kind: item.kind,
+                conversationId: activeChatId,
+                reportText: report.reportText,
+                structuredReport: report.structuredReport,
+                metadata: report.metadata,
+                timeline: report.timeline,
+                transcription: report.transcription,
+                keywords: [...new Set((report.reportText.toLowerCase().match(/[a-z0-9]{3,}/g) || []).slice(0, 500))],
+                sourceStoredLocally: true,
+                analysisVersion: MEDIA_ANALYSIS_VERSION,
+                translationVersion: translated.version
+            });
+        } catch (error) {
+            saveError = error && error.message ? error.message : String(error);
+        }
+        report.memoryStored = saved;
+        if (!saved) {
+            progressTracker.fail("Media memory save not verified: " + item.name, "The translated report is ready for this request, but IndexedDB did not confirm persistent report storage. " + (saveError || "No storage receipt was returned."));
+        } else {
+            progressTracker.complete("Translated media memory saved: " + item.name,
+                "Verified original file and translated report in IndexedDB. " + JSON.stringify({ kind: item.kind, metadata: result.metadata || {}, translation: translated.translationStats || {} }));
+        }
     }
-    return { reports: reports, memories: memories };
-}
 
+    progressTracker.update("Retrieving related previous media memory", "Searching saved local reports and ranking matches against the current question.");
+    const retrieval = await retrieveRelevantMediaMemory(userQuestion, Object.keys(reports));
+    progressTracker.complete("Previous media memory retrieval finished",
+        retrieval.records.length
+            ? "Checked " + retrieval.checked + " saved report(s); retrieved " + retrieval.records.length + " relevant record(s): " + retrieval.records.map(item => item.name + " (score " + item.score + ")").join(", ") + "."
+            : "Checked " + retrieval.checked + " saved report(s); no previous report matched this question.");
+    return { reports: reports, memories: memories, mediaMemoryContext: retrieval.context, retrievedMemoryRecords: retrieval.records };
+}
 
 // ====================================================
 // 9. CHAT DISPLAY
@@ -3700,17 +4132,18 @@ async function handleSendOnce() {
         // Their original bytes remain in this browser IndexedDB; only documents/code use Drive.
         if (attachmentsToSend.length) {
             updateRequestProgress("Preparing attachments", "Checking which files need local image, audio or video decoding.");
-            const analysisResult = await analyzeQueuedMediaLocally(attachmentsToSend, mediaProgress || createAssistantProgressTracker(loadingMessage));
+            const analysisResult = await analyzeQueuedMediaLocally(attachmentsToSend, mediaProgress || createAssistantProgressTracker(loadingMessage), text);
             clientMediaReports = analysisResult.reports;
-            const currentMediaIds = Object.keys(clientMediaReports);
-            if (currentMediaIds.length) {
-                mediaMemoryContext = findRelevantMediaMemory(text, currentMediaIds);
-                updateRequestProgress("Media decoding complete", currentMediaIds.length + " media file(s) processed. Analysis reports were saved locally where browser storage allowed; only structured text reports will be sent to your personal AI.");
-            }
+            mediaMemoryContext = analysisResult.mediaMemoryContext || "";
+            updateRequestProgress("Preparing translated evidence for your personal AI", Object.keys(clientMediaReports).length + " locally analyzed and translated media report(s) are ready. Original media stays in IndexedDB; only text/structured reports will be sent.");
         } else {
-            mediaMemoryContext = findRelevantMediaMemory(text);
-            if (mediaMemoryContext) {
-                setAssistantProgress(loadingMessage, "🗂 Retrieving previous media memory...", "Found earlier local media analysis that may relate to this question.");
+            updateRequestProgress("Retrieving previous media memory", "Searching this browser's saved translated media reports for references related to your question.");
+            const retrieval = await retrieveRelevantMediaMemory(text);
+            mediaMemoryContext = retrieval.context;
+            if (retrieval.records.length) {
+                updateRequestProgress("Previous media memory retrieved", "Checked " + retrieval.checked + " reports and selected " + retrieval.records.length + " relevant record(s): " + retrieval.records.map(item => item.name).join(", ") + ".");
+            } else {
+                updateRequestProgress("Media memory checked", "Checked " + retrieval.checked + " saved report(s); no relevant previous media record matched this question.");
             }
         }
 
@@ -3778,6 +4211,10 @@ async function handleSendOnce() {
             smartMode ? "Smart Search preparation is complete." : "Sending your request to the selected model."
         );
 
+        if (Object.keys(clientMediaReports).length || mediaMemoryContext) {
+            updateRequestProgress("Sending translated media evidence", "Packing the structured report, observation/prediction separation, timestamps and relevant previous media memories into the personal AI context.");
+        }
+        updateRequestProgress("Personal AI interpreting the request", "The selected personal model is receiving the user's question together with the translated evidence. Waiting for the actual model response.");
         const data = await apiRequest({
             model: selectedModel,
             messages: messages,
@@ -3794,6 +4231,7 @@ async function handleSendOnce() {
             logToSheet: true
         });
 
+        if (mediaProgress) mediaProgress.update("Checking AI response and save receipts", "The model request returned. Checking the response, cloud conversation-memory receipt and logging status.");
         if (data.modelStates) applyModelStates(data.modelStates);
         if (data.training) updateTrainingDisplay(data.training);
 
@@ -3818,8 +4256,9 @@ async function handleSendOnce() {
         const reply = extractReply(data);
         const compactReply = createCompactFileReply(reply);
         if (mediaProgress) {
-            const savedLabel = data.memorySaved ? "Conversation memory saved." : (data.memoryWarning || "Conversation memory save was not confirmed.");
-            mediaProgress.complete("AI response received", "The model answered. " + savedLabel);
+            const savedLabel = data.memorySaved ? "Cloud conversation memory saved." : (data.memoryWarning || "Cloud conversation-memory save was not confirmed.");
+            const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
+            mediaProgress.complete("Answer received and displayed", reportLabel + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
         } else {
             loadingMessage.remove();
         }
