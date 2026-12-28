@@ -423,7 +423,8 @@ Use the Train panel to research a topic and save source-linked notes for future 
         <button id="attachBtn" type="button" class="text-sm bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 rounded-lg">📎 Attach files</button>
         <div class="flex flex-col gap-1">
             <span class="attachment-status">PDF, DOCX, text/code, photos, MP3/audio and MP4/video · 7 MB per file · up to 4 files</span>
-            <span class="attachment-status">Photos, audio and video are decoded and kept locally in this browser. Only their text analysis reports go to your personal AI; documents and code files keep the existing private Google Drive workflow.</span>
+            <span class="attachment-status">Photos, audio and video are decoded and analyzed locally. Only text reports go to your personal AI; original media stays in this browser.</span>
+            <span class="attachment-status">First use needs internet to download and cache the local vision model (~8 MB) and speech model (~100 MB). Your media files are not uploaded to download these models.</span>
         </div>
     </div>
     <div id="attachmentList" class="hidden flex flex-wrap gap-2 mb-3"></div>
@@ -1377,11 +1378,22 @@ attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.ta
 // Image/audio/video bytes are decoded in the browser. No Gemini media-analysis
 // request is made. Reports contain measured observations, not guessed labels.
 
-const MEDIA_ANALYSIS_VERSION = "1.0.0";
+const MEDIA_ANALYSIS_VERSION = "2.0.0";
 const MEDIA_MEMORY_KEY = "ai_hub_media_memory_v1";
 const MEDIA_MEMORY_MAX_RECORDS = 30;
 const MEDIA_REPORT_MAX_CHARS = 14000;
 let mediaAnalysisAudioContext = null;
+
+// Local inference only: these models run inside the browser. The first use
+// downloads model weights from Hugging Face and caches them in the browser.
+// The user's image/audio/video bytes are passed to the local pipeline, never
+// uploaded to the model host or to Gemini.
+const TRANSFORMERS_JS_MODULE_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0";
+const LOCAL_VISION_MODEL_ID = "Xenova/yolos-tiny";
+const LOCAL_SPEECH_MODEL_ID = "Xenova/whisper-tiny";
+let transformersModulePromise = null;
+let localVisionPipelinePromise = null;
+let localSpeechPipelinePromise = null;
 
 function getMediaAnalysisAudioContext() {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -1390,6 +1402,165 @@ function getMediaAnalysisAudioContext() {
         mediaAnalysisAudioContext = new AudioContextClass();
     }
     return mediaAnalysisAudioContext;
+}
+
+function modelProgressText(progress) {
+    if (!progress || typeof progress !== "object") return "Preparing local model files...";
+    const file = String(progress.file || progress.name || "model file").split("/").pop();
+    const loaded = Number(progress.loaded);
+    const total = Number(progress.total);
+    if (Number.isFinite(loaded) && Number.isFinite(total) && total > 0) {
+        return "Downloading " + file + ": " + (loaded / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB";
+    }
+    if (Number.isFinite(progress.progress)) {
+        return "Downloading " + file + ": " + Number(progress.progress).toFixed(1) + "%";
+    }
+    return String(progress.status || "Preparing local model files...") + (file ? " · " + file : "");
+}
+
+async function loadTransformersModule(onProgress) {
+    if (!transformersModulePromise) {
+        transformersModulePromise = import(TRANSFORMERS_JS_MODULE_URL).catch(error => {
+            transformersModulePromise = null;
+            throw new Error("Could not load the local Transformers.js runtime. Check your internet connection and allow jsDelivr in this browser. Details: " + (error.message || String(error)));
+        });
+    }
+    if (onProgress) onProgress("Loading the browser-local inference runtime...");
+    return await transformersModulePromise;
+}
+
+async function createLocalPipeline(task, modelId, onProgress, forceWasm = false) {
+    const runtime = await loadTransformersModule(onProgress);
+    const useWebGPU = !forceWasm && Boolean(navigator.gpu);
+    const options = {
+        dtype: "q4",
+        progress_callback: progress => {
+            if (onProgress) onProgress(modelProgressText(progress));
+        }
+    };
+    if (useWebGPU) options.device = "webgpu";
+    try {
+        return await runtime.pipeline(task, modelId, options);
+    } catch (error) {
+        if (!useWebGPU) throw error;
+        if (onProgress) onProgress("WebGPU model setup failed; retrying with the browser's CPU/WASM runtime...");
+        return await runtime.pipeline(task, modelId, {
+            dtype: "q4",
+            device: "wasm",
+            progress_callback: progress => {
+                if (onProgress) onProgress(modelProgressText(progress));
+            }
+        });
+    }
+}
+
+async function getLocalVisionDetector(onProgress) {
+    if (!localVisionPipelinePromise) {
+        localVisionPipelinePromise = createLocalPipeline("object-detection", LOCAL_VISION_MODEL_ID, onProgress)
+            .catch(error => { localVisionPipelinePromise = null; throw error; });
+    }
+    return await localVisionPipelinePromise;
+}
+
+async function getLocalSpeechTranscriber(onProgress) {
+    if (!localSpeechPipelinePromise) {
+        localSpeechPipelinePromise = createLocalPipeline("automatic-speech-recognition", LOCAL_SPEECH_MODEL_ID, onProgress)
+            .catch(error => { localSpeechPipelinePromise = null; throw error; });
+    }
+    return await localSpeechPipelinePromise;
+}
+
+async function detectObjectsLocally(canvas, onProgress) {
+    if (onProgress) onProgress("Loading the quantized local object-detection model (first use downloads and caches its weights)...");
+    let detector = await getLocalVisionDetector(onProgress);
+    if (onProgress) onProgress("Running local object detection on the decoded image pixels...");
+    let output;
+    try {
+        output = await detector(canvas, { threshold: 0.25 });
+    } catch (firstError) {
+        if (!navigator.gpu) throw firstError;
+        onProgress("The WebGPU inference pass failed; loading the same model for CPU/WASM and retrying...");
+        localVisionPipelinePromise = createLocalPipeline("object-detection", LOCAL_VISION_MODEL_ID, onProgress, true)
+            .catch(error => { localVisionPipelinePromise = null; throw error; });
+        detector = await localVisionPipelinePromise;
+        output = await detector(canvas, { threshold: 0.25 });
+    }
+    return (Array.isArray(output) ? output : []).slice(0, 40).map(item => ({
+        label: String(item.label || "unknown object"),
+        score: Number(item.score || 0),
+        box: item.box ? {
+            left: Number(item.box.xmin || 0),
+            top: Number(item.box.ymin || 0),
+            right: Number(item.box.xmax || 0),
+            bottom: Number(item.box.ymax || 0)
+        } : null
+    }));
+}
+
+async function resampleAudioBufferToMono16k(audioBuffer, onProgress = () => {}) {
+    const targetRate = 16000;
+    const sourceRate = audioBuffer.sampleRate;
+    const outputLength = Math.max(1, Math.floor(audioBuffer.duration * targetRate));
+    const output = new Float32Array(outputLength);
+    const channels = Array.from({ length: audioBuffer.numberOfChannels }, (_, index) => audioBuffer.getChannelData(index));
+    const ratio = sourceRate / targetRate;
+    for (let i = 0; i < outputLength; i++) {
+        const position = i * ratio;
+        const left = Math.floor(position);
+        const fraction = position - left;
+        let value = 0;
+        for (const channel of channels) {
+            const a = channel[Math.min(channel.length - 1, left)] || 0;
+            const b = channel[Math.min(channel.length - 1, left + 1)] || 0;
+            value += a + (b - a) * fraction;
+        }
+        output[i] = value / channels.length;
+        if (i > 0 && i % 320000 === 0) {
+            onProgress("Resampling audio to 16 kHz mono: " + i.toLocaleString() + " / " + outputLength.toLocaleString() + " samples...");
+            await mediaYield();
+        }
+    }
+    return output;
+}
+
+async function transcribeDecodedAudioLocally(audioBuffer, onProgress) {
+    const startedAt = performance.now();
+    if (onProgress) onProgress("Preparing mono 16 kHz PCM for local Whisper transcription...");
+    const samples = await resampleAudioBufferToMono16k(audioBuffer, onProgress);
+    if (onProgress) onProgress("Loading the multilingual Whisper-tiny model. First use downloads and caches approximately 100 MB of model files...");
+    let transcriber = await getLocalSpeechTranscriber(onProgress);
+    if (onProgress) onProgress("Running local Whisper inference over " + formatSeconds(audioBuffer.duration) + " of decoded audio. No audio is sent to a transcription service...");
+    let output;
+    try {
+        output = await transcriber(
+            { raw: samples, sampling_rate: 16000 },
+            { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true }
+        );
+    } catch (firstError) {
+        if (!navigator.gpu) throw firstError;
+        onProgress("The WebGPU speech pass failed; loading Whisper for CPU/WASM and retrying locally...");
+        localSpeechPipelinePromise = createLocalPipeline("automatic-speech-recognition", LOCAL_SPEECH_MODEL_ID, onProgress, true)
+            .catch(error => { localSpeechPipelinePromise = null; throw error; });
+        transcriber = await localSpeechPipelinePromise;
+        output = await transcriber(
+            { raw: samples, sampling_rate: 16000 },
+            { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true }
+        );
+    }
+    const text = String(output && output.text || "").trim();
+    const chunks = Array.isArray(output && output.chunks) ? output.chunks.map(chunk => ({
+        text: String(chunk.text || "").trim(),
+        start: Array.isArray(chunk.timestamp) ? chunk.timestamp[0] : null,
+        end: Array.isArray(chunk.timestamp) ? chunk.timestamp[1] : null
+    })).filter(chunk => chunk.text) : [];
+    return {
+        status: text ? "completed" : "empty",
+        transcript: text,
+        chunks: chunks,
+        model: LOCAL_SPEECH_MODEL_ID,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        reason: text ? "" : "The local model returned no transcript. This can happen when there is no intelligible speech."
+    };
 }
 
 function mediaYield() {
@@ -1430,7 +1601,8 @@ async function loadImageForAnalysis(file) {
     }
 }
 
-function analyzeImageCanvas(canvas) {
+async function analyzeImageCanvas(canvas, onProgress = () => {}) {
+    const startedAt = performance.now();
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) throw new Error("Could not create a readable image canvas.");
     const width = canvas.width;
@@ -1438,23 +1610,25 @@ function analyzeImageCanvas(canvas) {
     if (!width || !height) throw new Error("The decoded image has no pixels.");
     const imageData = ctx.getImageData(0, 0, width, height);
     const pixels = imageData.data;
-    const targetSamples = 90000;
-    const step = Math.max(1, Math.floor(Math.sqrt((width * height) / targetSamples)));
     const colourBins = new Uint32Array(64);
     const tileSums = Array.from({ length: 16 }, () => ({ r: 0, g: 0, b: 0, l: 0, n: 0 }));
     let sumR = 0, sumG = 0, sumB = 0, sumL = 0, sumL2 = 0, count = 0;
     let edgeSum = 0, edgeCount = 0;
+    let transparentCount = 0;
+    const totalPixels = width * height;
 
     function luminanceAt(x, y) {
         const index = (y * width + x) * 4;
         return 0.2126 * pixels[index] + 0.7152 * pixels[index + 1] + 0.0722 * pixels[index + 2];
     }
 
-    for (let y = 0; y < height; y += step) {
-        for (let x = 0; x < width; x += step) {
+    // Every pixel in the working image is inspected. Row batches yield to the
+    // browser so the real work remains visible and the page stays responsive.
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
             const index = (y * width + x) * 4;
             const alpha = pixels[index + 3] / 255;
-            if (alpha < 0.03) continue;
+            if (alpha < 0.03) { transparentCount++; continue; }
             const r = pixels[index], g = pixels[index + 1], b = pixels[index + 2];
             const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             sumR += r; sumG += g; sumB += b; sumL += l; sumL2 += l * l; count++;
@@ -1464,12 +1638,16 @@ function analyzeImageCanvas(canvas) {
             const tileY = Math.min(3, Math.floor(y / height * 4));
             const tile = tileSums[tileY * 4 + tileX];
             tile.r += r; tile.g += g; tile.b += b; tile.l += l; tile.n++;
-            if (x + step < width && y + step < height) {
-                const dx = Math.abs(luminanceAt(x + step, y) - l);
-                const dy = Math.abs(luminanceAt(x, y + step) - l);
-                edgeSum += (dx + dy) / 2;
+            if (x + 1 < width && y + 1 < height) {
+                const right = Math.abs(luminanceAt(x + 1, y) - l);
+                const down = Math.abs(luminanceAt(x, y + 1) - l);
+                edgeSum += (right + down) / 2;
                 edgeCount++;
             }
+        }
+        if (y > 0 && y % 32 === 0) {
+            onProgress("Pixel decoder: scanned " + ((y * width).toLocaleString()) + " / " + totalPixels.toLocaleString() + " pixels (" + Math.round(y / height * 100) + "% of rows)...");
+            await mediaYield();
         }
     }
     if (!count) throw new Error("The image appears to be fully transparent.");
@@ -1496,31 +1674,34 @@ function analyzeImageCanvas(canvas) {
     const darkest = [...tiles].sort((a, b) => a.averageBrightness - b.averageBrightness).slice(0, 3);
     const brightest = [...tiles].sort((a, b) => b.averageBrightness - a.averageBrightness).slice(0, 3);
     return {
-        width, height, sampleCount: count,
+        width, height, sampleCount: count, totalPixels: totalPixels, transparentPixels: transparentCount,
         averageColour: average,
         meanBrightness: meanL,
         contrast: contrast,
         edgeChange: edgeCount ? edgeSum / edgeCount : 0,
         dominantColours: dominant,
         darkestTiles: darkest.map(tile => "tile " + (tile.index + 1) + " brightness " + tile.averageBrightness.toFixed(1)),
-        brightestTiles: brightest.map(tile => "tile " + (tile.index + 1) + " brightness " + tile.averageBrightness.toFixed(1))
+        brightestTiles: brightest.map(tile => "tile " + (tile.index + 1) + " brightness " + tile.averageBrightness.toFixed(1)),
+        processingMs: Math.round(performance.now() - startedAt)
     };
 }
 
 async function analyzeImageFileLocally(file, onProgress) {
-    onProgress("Decoding image pixels...");
+    const startedAt = performance.now();
+    onProgress("Decoding the original image file...");
     const decoded = await loadImageForAnalysis(file);
     try {
         const originalWidth = decoded.width || decoded.naturalWidth;
         const originalHeight = decoded.height || decoded.naturalHeight;
-        const scale = Math.min(1, 1400 / Math.max(originalWidth, originalHeight));
+        const scale = Math.min(1, 2048 / Math.max(originalWidth, originalHeight));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(originalWidth * scale));
         canvas.height = Math.max(1, Math.round(originalHeight * scale));
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         ctx.drawImage(decoded, 0, 0, canvas.width, canvas.height);
-        onProgress("Reading colour, brightness, spatial distribution and edge changes...");
-        const features = analyzeImageCanvas(canvas);
+        onProgress("Running a full working-resolution pixel scan (every visible pixel)...");
+        const features = await analyzeImageCanvas(canvas, onProgress);
+        const detections = await detectObjectsLocally(canvas, onProgress);
         let detectedText = [];
         let textStatus = "No browser-native on-device OCR engine is available.";
         if ("TextDetector" in window) {
@@ -1534,26 +1715,37 @@ async function analyzeImageFileLocally(file, onProgress) {
                 textStatus = "Browser-native text detection failed: " + (error.message || String(error));
             }
         }
+        const objectLines = detections.length
+            ? detections.map(item => "- " + item.label + " · confidence " + (item.score * 100).toFixed(1) + "%" + (item.box ? " · box [" + [item.box.left, item.box.top, item.box.right, item.box.bottom].map(Math.round).join(", ") + "]" : ""))
+            : ["- The local object detector returned no objects above its 25% threshold."];
         const lines = [
-            "IMAGE DECODING AND PIXEL ANALYSIS",
+            "IMAGE DECODING, FULL-PIXEL ANALYSIS AND LOCAL OBJECT DETECTION",
             "Original dimensions: " + originalWidth + " × " + originalHeight + " pixels.",
-            "Analysis canvas: " + features.width + " × " + features.height + " pixels; sampled " + features.sampleCount + " visible pixels.",
+            "Analysis canvas: " + features.width + " × " + features.height + " pixels; inspected " + features.sampleCount.toLocaleString() + " visible pixels out of " + features.totalPixels.toLocaleString() + " decoded pixels (" + features.transparentPixels.toLocaleString() + " transparent pixels skipped).",
             "Average RGB colour: " + formatRgb(features.averageColour) + ".",
             "Average brightness (0–255): " + features.meanBrightness.toFixed(1) + ".",
             "Brightness variation (standard deviation): " + features.contrast.toFixed(1) + ".",
-            "Average neighbouring-pixel luminance change: " + features.edgeChange.toFixed(1) + ". This is an edge/texture indicator, not object detection.",
+            "Average adjacent-pixel luminance change: " + features.edgeChange.toFixed(1) + ".",
             "Most common coarse colour groups: " + features.dominantColours.join("; ") + ".",
             "Darkest 4×4 spatial regions: " + features.darkestTiles.join("; ") + ".",
             "Brightest 4×4 spatial regions: " + features.brightestTiles.join("; ") + ".",
+            "LOCAL OBJECT DETECTION (YOLOS-tiny, quantized ONNX, browser inference): " + detections.length + " detections.",
+            ...objectLines,
             "Text detection: " + textStatus,
             detectedText.length ? "Candidate visible text (verify carefully): " + detectedText.join(" | ") : "No OCR text is claimed by this analysis.",
-            "Limitations: Pixel statistics do not identify object names, people, actions or scene meaning by themselves. Semantic object recognition is not installed in this build."
+            "Measured processing time: " + ((performance.now() - startedAt) / 1000).toFixed(2) + " seconds.",
+            "Limitations: The object detector can miss objects, confuse similar categories, or return incorrect confidence scores. It detects only categories learned by its model; it does not provide general scene understanding or reliable OCR. Pixel statistics are measurements, not object labels."
         ];
         return {
             kind: "image",
-            processor: "Browser LocalVisionEngine (Canvas pixel analysis)",
+            processor: "Browser LocalVisionEngine (full-pixel Canvas scan + YOLOS-tiny local ONNX object detector)",
             summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
-            metadata: { width: originalWidth, height: originalHeight, analysisWidth: features.width, analysisHeight: features.height }
+            metadata: {
+                width: originalWidth, height: originalHeight,
+                analysisWidth: features.width, analysisHeight: features.height,
+                pixelsScanned: features.sampleCount, totalDecodedPixels: features.totalPixels,
+                detections: detections.length, processingMs: Math.round(performance.now() - startedAt)
+            }
         };
     } finally {
         if (decoded && typeof decoded.close === "function") decoded.close();
@@ -1641,92 +1833,6 @@ function estimatePitchAutocorrelation(frame, sampleRate) {
     return rate / bestLag;
 }
 
-async function startOnDeviceSpeechRecognition(audioTrack, onProgress) {
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Recognition) return { status: "unavailable", reason: "This browser has no SpeechRecognition API." };
-    const recognition = new Recognition();
-    if (!("processLocally" in recognition)) {
-        return { status: "unavailable", reason: "This browser's speech-recognition API does not expose its on-device-only mode." };
-    }
-    const language = localStorage.getItem("ai_hub_transcription_language") || "en-CA";
-    recognition.processLocally = true;
-    recognition.lang = language;
-    recognition.continuous = true;
-    recognition.interimResults = false;
-    if (typeof Recognition.available === "function") {
-        try {
-            const availability = await Recognition.available({ langs: [language], processLocally: true });
-            if (availability !== "available") {
-                return { status: "not-installed", reason: "The on-device speech package for " + language + " is not installed in this browser." };
-            }
-        } catch (error) {
-            return { status: "unavailable", reason: "Could not verify local speech-package availability: " + (error.message || String(error)) };
-        }
-    }
-    const state = { transcript: "", error: "", finished: false, resolveEnd: null };
-    const ended = new Promise(resolve => { state.resolveEnd = resolve; });
-    recognition.onresult = event => {
-        const pieces = [];
-        for (let i = event.resultIndex || 0; i < event.results.length; i++) {
-            const result = event.results[i];
-            if (result && result.isFinal && result[0] && result[0].transcript) pieces.push(result[0].transcript.trim());
-        }
-        if (pieces.length) state.transcript = (state.transcript + " " + pieces.join(" ")).trim().slice(0, 12000);
-    };
-    recognition.onerror = event => {
-        state.error = event && event.error ? String(event.error) : "Speech recognition failed.";
-        state.finished = true;
-        state.resolveEnd();
-    };
-    recognition.onend = () => {
-        state.finished = true;
-        state.resolveEnd();
-    };
-    try {
-        // Supplying the decoded media track avoids microphone capture and keeps
-        // recognition explicitly in on-device mode. There is no remote fallback.
-        recognition.start(audioTrack);
-        if (onProgress) onProgress("On-device speech transcription started (" + language + ").");
-        return {
-            status: "running",
-            stop: async () => {
-                try { recognition.stop(); } catch (_) {}
-                await Promise.race([ended, new Promise(resolve => setTimeout(resolve, 4000))]);
-                return state.error
-                    ? { status: "failed", reason: state.error, transcript: state.transcript }
-                    : state.transcript
-                        ? { status: "completed", transcript: state.transcript, language: language }
-                        : { status: "empty", reason: "No speech transcript was returned.", transcript: "" };
-            }
-        };
-    } catch (error) {
-        return { status: "unavailable", reason: "This browser could not start track-based local transcription: " + (error.message || String(error)) };
-    }
-}
-
-async function transcribeDecodedAudioLocally(audioBuffer, onProgress) {
-    const context = getMediaAnalysisAudioContext();
-    const destination = context.createMediaStreamDestination();
-    const source = context.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(destination);
-    const speech = await startOnDeviceSpeechRecognition(destination.stream.getAudioTracks()[0], onProgress);
-    if (speech.status !== "running") {
-        try { source.disconnect(); destination.disconnect(); } catch (_) {}
-        return speech;
-    }
-    if (context.state === "suspended") await context.resume().catch(() => {});
-    const ended = new Promise(resolve => { source.onended = resolve; });
-    try {
-        source.start();
-        await Promise.race([ended, new Promise(resolve => setTimeout(resolve, Math.max(20000, Math.min(900000, audioBuffer.duration * 1000 + 20000))))]);
-    } finally {
-        try { source.stop(); } catch (_) {}
-        try { source.disconnect(); destination.disconnect(); } catch (_) {}
-    }
-    return await speech.stop();
-}
-
 function getAudioFrameFeatures(frame, sampleRate, previousMagnitudes) {
     let sum = 0, sumSquares = 0, peak = 0, crossings = 0;
     for (let i = 0; i < frame.length; i++) {
@@ -1767,6 +1873,7 @@ function getAudioFrameFeatures(frame, sampleRate, previousMagnitudes) {
 }
 
 async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
+    const startedAt = performance.now();
     const sampleRate = audioBuffer.sampleRate;
     const channels = audioBuffer.numberOfChannels;
     const sampleCount = audioBuffer.length;
@@ -1774,12 +1881,12 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
     if (sampleCount < windowSize) throw new Error("The decoded audio is too short to analyze reliably.");
     const channelData = Array.from({ length: channels }, (_, channel) => audioBuffer.getChannelData(channel));
 
-    // Pass 1: inexpensive 250 ms measurements across the complete recording.
-    // This catches broad activity changes without running an FFT at every point.
+    // Pass 1: scan every decoded sample in 250 ms blocks.
     const coarseSize = Math.max(1, Math.floor(sampleRate * 0.25));
     const coarse = [];
     let globalPeak = 0;
     let coarseRmsTotal = 0;
+    let allSampleSquares = 0;
     for (let start = 0; start < sampleCount; start += coarseSize) {
         const end = Math.min(sampleCount, start + coarseSize);
         let sumSquares = 0, peak = 0, crossings = 0, previous = 0, count = 0;
@@ -1788,24 +1895,18 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
             for (let channel = 0; channel < channels; channel++) value += channelData[channel][i] || 0;
             value /= channels;
             sumSquares += value * value;
+            allSampleSquares += value * value;
             peak = Math.max(peak, Math.abs(value));
             if (count && ((previous < 0 && value >= 0) || (previous >= 0 && value < 0))) crossings++;
             previous = value;
             count++;
         }
         const rms = Math.sqrt(sumSquares / Math.max(1, count));
-        const item = {
-            start: start,
-            time: (start + end) / (2 * sampleRate),
-            rms: rms,
-            peak: peak,
-            zcr: crossings / Math.max(1, count - 1)
-        };
-        coarse.push(item);
+        coarse.push({ start: start, time: (start + end) / (2 * sampleRate), rms: rms, peak: peak, zcr: crossings / Math.max(1, count - 1) });
         coarseRmsTotal += rms;
         globalPeak = Math.max(globalPeak, peak);
-        if (coarse.length % 32 === 0) {
-            onProgress("Coarse audio scan: " + formatSeconds(item.time) + " of " + formatSeconds(audioBuffer.duration) + "...");
+        if (coarse.length % 16 === 0 || end === sampleCount) {
+            onProgress("Full PCM scan: processed " + end.toLocaleString() + " / " + sampleCount.toLocaleString() + " sample frames (" + formatSeconds(end / sampleRate) + " of " + formatSeconds(audioBuffer.duration) + ")...");
             await mediaYield();
         }
     }
@@ -1813,52 +1914,28 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
     const averageRms = coarseRmsTotal / Math.max(1, coarse.length);
     const rmsFloor = Math.max(averageRms, 0.00001);
     const maxPeak = Math.max(globalPeak, 0.00001);
-
-    // Rank rapid changes, loud transients and unusual zero-crossing changes.
-    // Keep at most 100 event regions, separated so one event is not repeated.
-    const eventCandidates = coarse.map((item, index) => {
+    const selectedBlocks = coarse.map((item, index) => {
         const previous = coarse[Math.max(0, index - 1)];
         const next = coarse[Math.min(coarse.length - 1, index + 1)];
         const rmsChange = Math.max(Math.abs(item.rms - previous.rms), Math.abs(next.rms - item.rms)) / rmsFloor;
         const zcrChange = Math.max(Math.abs(item.zcr - previous.zcr), Math.abs(next.zcr - item.zcr));
         const peakChange = Math.max(Math.abs(item.peak - previous.peak), Math.abs(next.peak - item.peak)) / maxPeak;
-        const energyRatio = item.rms / rmsFloor;
-        const peakRatio = item.peak / maxPeak;
-        const score = rmsChange * 1.4 + zcrChange * 3 + peakChange * 0.65 + Math.max(0, energyRatio - 1) * 0.35 + peakRatio * 0.1;
-        // Absolute loudness alone is not a change: a steady loud tone/music bed
-        // remains a stable segment. High-detail work is reserved for transitions.
-        const noteworthy = rmsChange > 0.35 || zcrChange > 0.055 || peakChange > 0.35;
-        return { ...item, score: score, isEvent: noteworthy };
-    }).filter(item => item.isEvent).sort((a, b) => b.score - a.score);
-
-    const eventBlocks = [];
-    eventCandidates.forEach(candidate => {
-        if (eventBlocks.length >= 100) return;
-        if (eventBlocks.some(existing => Math.abs(existing.time - candidate.time) < 0.32)) return;
-        eventBlocks.push(candidate);
+        const isEvent = rmsChange > 0.35 || zcrChange > 0.055 || peakChange > 0.35;
+        return { ...item, isEvent: isEvent };
     });
 
-    // Also sample stable background regions, so the report does not describe
-    // only loud events. This is a bounded, evenly-spaced representation.
-    const backgroundBlocks = [];
-    const backgroundCount = Math.min(80, coarse.length);
-    const backgroundStride = Math.max(1, Math.floor(coarse.length / backgroundCount));
-    for (let i = 0; i < coarse.length && backgroundBlocks.length < backgroundCount; i += backgroundStride) {
-        const item = coarse[i];
-        if (eventBlocks.some(event => Math.abs(event.time - item.time) < 0.32)) continue;
-        backgroundBlocks.push({ ...item, score: 0, isEvent: false });
-    }
-
-    const selectedBlocks = [...eventBlocks, ...backgroundBlocks].sort((a, b) => a.time - b.time);
+    const plannedWindows = selectedBlocks.reduce((sum, block) => sum + (block.isEvent ? 5 : 1), 0);
     const frame = new Float32Array(windowSize);
     const results = [];
     const pitches = [];
     let totalLow = 0, totalMid = 0, totalHigh = 0;
     let previousMagnitudes = null;
     let previousTime = -1;
+    let windowCounter = 0;
 
-    // Pass 2: fast-changing sections get five short FFT windows; stable
-    // sections get one representative window. This is the adaptive detail pass.
+    // Pass 2: all stable 250 ms regions get an FFT; regions that change rapidly
+    // get five short-time FFT windows. This is genuine adaptive analysis across
+    // the entire decoded track, not a small hand-picked subset.
     for (let blockIndex = 0; blockIndex < selectedBlocks.length; blockIndex++) {
         const block = selectedBlocks[blockIndex];
         const offsets = block.isEvent ? [0.025, 0.075, 0.125, 0.175, 0.225] : [0.125];
@@ -1873,29 +1950,20 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
             const time = (start + windowSize / 2) / sampleRate;
             const adjacentMagnitudes = previousMagnitudes && time - previousTime <= 0.09 ? previousMagnitudes : null;
             const feature = getAudioFrameFeatures(frame, sampleRate, adjacentMagnitudes);
-            const pitch = results.length % 2 === 0 ? estimatePitchAutocorrelation(frame, sampleRate) : null;
+            const pitch = windowCounter % 2 === 0 ? estimatePitchAutocorrelation(frame, sampleRate) : null;
             results.push({
-                time: time,
-                rms: feature.rms,
-                peak: feature.peak,
-                zcr: feature.zeroCrossingRate,
-                centroid: feature.centroidHz,
-                low: feature.lowEnergy,
-                mid: feature.midEnergy,
-                high: feature.highEnergy,
-                flux: feature.spectralFlux,
-                pitch: pitch,
-                detailed: block.isEvent
+                time: time, rms: feature.rms, peak: feature.peak, zcr: feature.zeroCrossingRate,
+                centroid: feature.centroidHz, low: feature.lowEnergy, mid: feature.midEnergy,
+                high: feature.highEnergy, flux: feature.spectralFlux, pitch: pitch, detailed: block.isEvent
             });
             if (pitch) pitches.push(pitch);
-            totalLow += feature.lowEnergy;
-            totalMid += feature.midEnergy;
-            totalHigh += feature.highEnergy;
+            totalLow += feature.lowEnergy; totalMid += feature.midEnergy; totalHigh += feature.highEnergy;
             previousMagnitudes = feature.magnitudes;
             previousTime = time;
+            windowCounter++;
         }
-        if (blockIndex % 8 === 0 || blockIndex === selectedBlocks.length - 1) {
-            onProgress("Adaptive audio analysis: region " + (blockIndex + 1) + " of " + selectedBlocks.length + (block.isEvent ? " (high-detail)" : " (stable sample)"));
+        if (blockIndex % 4 === 0 || blockIndex === selectedBlocks.length - 1) {
+            onProgress("Adaptive FFT/pitch analysis: " + windowCounter.toLocaleString() + " / " + plannedWindows.toLocaleString() + " windows; region " + (blockIndex + 1) + " / " + selectedBlocks.length + (block.isEvent ? " (rapid-change region, high detail)" : " (stable region)"));
             await mediaYield();
         }
     }
@@ -1905,7 +1973,7 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
     const byImportance = [...results].sort((a, b) => (b.flux * 0.65 + b.rms * 0.35) - (a.flux * 0.65 + a.rms * 0.35));
     const events = [];
     byImportance.forEach(item => {
-        if (events.length >= 12) return;
+        if (events.length >= 18) return;
         if (events.some(existing => Math.abs(existing.time - item.time) < 0.65)) return;
         if (item.rms < averageRms * 1.25 && item.flux < 0.025) return;
         events.push(item);
@@ -1915,56 +1983,66 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress) {
     const pitchMax = pitches.length ? Math.max(...pitches) : null;
     const detailedCount = results.filter(item => item.detailed).length;
     const lines = [
-        "AUDIO DECODING AND ADAPTIVE DIGITAL SIGNAL ANALYSIS",
+        "AUDIO DECODING AND FULL-TRACK ADAPTIVE DIGITAL SIGNAL ANALYSIS",
         "Duration: " + audioBuffer.duration.toFixed(2) + " seconds.",
-        "Decoded sample rate: " + sampleRate + " Hz; channels: " + channels + ".",
-        "Coarse scan: " + coarse.length + " regions of approximately 250 ms each. Detailed FFT analysis: " + results.length + " windows, including " + detailedCount + " high-detail windows around rapid or notable changes.",
-        "Average RMS amplitude across the coarse scan: " + averageRms.toFixed(5) + "; maximum peak amplitude: " + globalPeak.toFixed(5) + ".",
-        "Frequency-band energy share in sampled detailed windows: low (<250 Hz) " + (totalLow / totalBandEnergy * 100).toFixed(1) + "%, mid (250–2000 Hz) " + (totalMid / totalBandEnergy * 100).toFixed(1) + "%, high (>2000 Hz) " + (totalHigh / totalBandEnergy * 100).toFixed(1) + "%.",
-        "Pitch estimate: " + (pitches.length ? pitchMin.toFixed(0) + "–" + pitchMax.toFixed(0) + " Hz across selected harmonic frames" : "no stable pitch estimate found")
+        "Decoded sample rate: " + sampleRate + " Hz; channels: " + channels + "; total decoded sample frames: " + sampleCount.toLocaleString() + ".",
+        "PCM scan: every sample frame inspected in " + coarse.length.toLocaleString() + " regions of approximately 250 ms.",
+        "Detailed analysis: " + results.length.toLocaleString() + " FFT windows across the complete recording; " + detailedCount.toLocaleString() + " windows belonged to rapid-change regions. " + (results.length ? "" : "No FFT windows were completed."),
+        "Average RMS amplitude across the complete PCM scan: " + Math.sqrt(allSampleSquares / Math.max(1, sampleCount)).toFixed(5) + "; maximum peak amplitude: " + globalPeak.toFixed(5) + ".",
+        "Frequency-band energy share in detailed windows: low (<250 Hz) " + (totalLow / totalBandEnergy * 100).toFixed(1) + "%, mid (250–2000 Hz) " + (totalMid / totalBandEnergy * 100).toFixed(1) + "%, high (>2000 Hz) " + (totalHigh / totalBandEnergy * 100).toFixed(1) + "%.",
+        "Pitch estimate: " + (pitches.length ? pitchMin.toFixed(0) + "–" + pitchMax.toFixed(0) + " Hz across selected frames" : "no stable pitch estimate found")
     ];
     if (events.length) {
         lines.push("Notable measured changes:");
-        events.forEach(item => lines.push(
-            "- " + formatSeconds(item.time) + ": RMS " + item.rms.toFixed(5) + ", peak " + item.peak.toFixed(5) +
-            ", spectral centroid " + item.centroid.toFixed(0) + " Hz, spectral flux " + item.flux.toFixed(4) + "."
-        ));
+        events.forEach(item => lines.push("- " + formatSeconds(item.time) + ": RMS " + item.rms.toFixed(5) + ", peak " + item.peak.toFixed(5) + ", spectral centroid " + item.centroid.toFixed(0) + " Hz, spectral flux " + item.flux.toFixed(4) + "."));
     } else {
         lines.push("No standout amplitude/frequency-change events crossed the current reporting thresholds.");
     }
     lines.push(
-        "Speech transcription is handled separately by the optional on-device transcription step. No remote transcription service is used.",
-        "Limitations: These are acoustic measurements, not a transcript or guaranteed sound-source identification. Pitch may describe music or tones as well as voiced sounds. Frequency-band shares summarize the sampled detailed windows, not every audio sample."
+        "Speech transcription is performed separately by the local Whisper-tiny model; it is not used as the audio analyzer.",
+        "Limitations: DSP measurements do not establish the exact source of a sound. Whisper can mishear speech, omit background activity, or hallucinate words over music/noise. Treat its transcript as a separate best-effort layer, not a replacement for the waveform and frequency analysis."
     );
     return {
         kind: "audio",
-        processor: "Browser LocalAudioEngine (PCM, adaptive RMS/ZCR scan, FFT, spectral analysis, autocorrelation)",
+        processor: "Browser LocalAudioEngine (full PCM scan + adaptive FFT/spectral flux/ZCR/autocorrelation + local Whisper transcription)",
         summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
-        metadata: { duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels, coarseRegions: coarse.length, analysisFrames: results.length, detailedFrames: detailedCount },
-        timeline: results.filter((_, index) => index % 2 === 0).slice(0, 180).map(item => ({ time: item.time, rms: item.rms, centroidHz: item.centroid, flux: item.flux, pitchHz: item.pitch, detailed: item.detailed }))
+        metadata: { duration: audioBuffer.duration, sampleRate: sampleRate, channels: channels, sampleFramesScanned: sampleCount, coarseRegions: coarse.length, analysisFrames: results.length, detailedFrames: detailedCount, processingMs: Math.round(performance.now() - startedAt) },
+        timeline: results.filter((_, index) => index % 2 === 0).slice(0, 240).map(item => ({ time: item.time, rms: item.rms, centroidHz: item.centroid, flux: item.flux, pitchHz: item.pitch, detailed: item.detailed }))
     };
 }
 
 async function analyzeAudioFileLocally(file, onProgress) {
-    onProgress("Decoding audio file into PCM samples...");
+    const startedAt = performance.now();
+    onProgress("Reading the complete audio file and decoding it into PCM samples...");
     const context = getMediaAnalysisAudioContext();
     const arrayBuffer = await file.arrayBuffer();
     const decoded = await context.decodeAudioData(arrayBuffer.slice(0));
-    onProgress("Audio decoded. Measuring waveform, frequency bands, texture and pitch...");
+    onProgress("Audio decoded: " + decoded.length.toLocaleString() + " sample frames. Beginning full-track DSP analysis...");
     const analysis = await analyzeAudioBufferLocally(decoded, onProgress);
-    onProgress("Checking for an installed on-device speech-transcription engine...");
-    const transcript = await transcribeDecodedAudioLocally(decoded, onProgress);
+    onProgress("Starting the separate local speech-transcription pass...");
+    let transcript;
+    try {
+        transcript = await transcribeDecodedAudioLocally(decoded, onProgress);
+    } catch (error) {
+        transcript = { status: "unavailable", reason: error.message || String(error), transcript: "", chunks: [] };
+    }
     onProgress(transcript.status === "completed"
-        ? "On-device speech transcription completed. Adding the transcript to the analysis report..."
-        : "On-device transcription unavailable or produced no transcript. No remote transcription was used.");
-    const transcriptLines = ["ON-DEVICE SPEECH TRANSCRIPTION:"];
+        ? "Local Whisper transcription finished. Adding timestamped transcript chunks..."
+        : "Local transcription unavailable: " + (transcript.reason || transcript.status) + ". Acoustic analysis remains available.");
+    const transcriptLines = ["LOCAL SPEECH TRANSCRIPTION:"];
     if (transcript.status === "completed") {
-        transcriptLines.push("Language: " + transcript.language + ".", "Transcript (no word-level timestamps supplied by the browser): " + transcript.transcript);
+        transcriptLines.push("Model: " + transcript.model + ".", "Transcript: " + transcript.transcript);
+        transcript.chunks.slice(0, 160).forEach(chunk => {
+            const start = Number.isFinite(chunk.start) ? formatSeconds(chunk.start) : "time unknown";
+            const end = Number.isFinite(chunk.end) ? formatSeconds(chunk.end) : "time unknown";
+            transcriptLines.push("- " + start + "–" + end + ": " + chunk.text);
+        });
     } else {
         transcriptLines.push("Not produced: " + (transcript.reason || transcript.status) + ". No cloud/remote transcription fallback was used.");
     }
-    analysis.summary = (analysis.summary + "\n\n" + transcriptLines.join("\n")).slice(0, MEDIA_REPORT_MAX_CHARS);
+    analysis.summary = (analysis.summary + "\n\n" + transcriptLines.join("\n") + "\nTotal audio processing time: " + ((performance.now() - startedAt) / 1000).toFixed(2) + " seconds.").slice(0, MEDIA_REPORT_MAX_CHARS);
     analysis.transcription = transcript;
+    analysis.metadata.processingMs = Math.round(performance.now() - startedAt);
     return analysis;
 }
 
@@ -2024,16 +2102,23 @@ function summarizeVideoAudioSample(timeData, frequencyData, sampleRate) {
 
 async function analyzeVideoAudioTrack(video, onProgress) {
     const context = getMediaAnalysisAudioContext();
+    let source = null, analyser = null, silentOutput = null, speechDestination = null;
+    let recorder = null;
+    const recordedChunks = [];
     try {
         if (context.state === "suspended") await context.resume();
-        const source = context.createMediaElementSource(video);
-        const speechDestination = context.createMediaStreamDestination();
+        source = context.createMediaElementSource(video);
+        speechDestination = context.createMediaStreamDestination();
         source.connect(speechDestination);
-        const speechSession = await startOnDeviceSpeechRecognition(speechDestination.stream.getAudioTracks()[0], onProgress);
-        const analyser = context.createAnalyser();
+        const canRecord = typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus");
+        if (canRecord) {
+            recorder = new MediaRecorder(speechDestination.stream, { mimeType: "audio/webm;codecs=opus" });
+            recorder.ondataavailable = event => { if (event.data && event.data.size) recordedChunks.push(event.data); };
+        }
+        analyser = context.createAnalyser();
         analyser.fftSize = 2048;
         analyser.smoothingTimeConstant = 0.15;
-        const silentOutput = context.createGain();
+        silentOutput = context.createGain();
         silentOutput.gain.value = 0;
         source.connect(analyser);
         analyser.connect(silentOutput);
@@ -2045,6 +2130,7 @@ async function analyzeVideoAudioTrack(video, onProgress) {
         video.volume = 1;
         video.playbackRate = 1;
         await seekVideoTo(video, 0);
+        if (recorder) recorder.start(1000);
         await video.play();
         let lastProgressAt = 0;
         while (!video.ended && !video.paused) {
@@ -2053,43 +2139,64 @@ async function analyzeVideoAudioTrack(video, onProgress) {
             const feature = summarizeVideoAudioSample(timeData, frequencyData, context.sampleRate);
             const time = video.currentTime;
             if (!samples.length || time - samples[samples.length - 1].time >= 0.08) samples.push({ time: time, ...feature });
-            if (time - lastProgressAt >= 2) {
-                onProgress("Analyzing video audio at " + formatSeconds(time) + " of " + formatSeconds(video.duration) + "...");
+            if (time - lastProgressAt >= 1) {
+                onProgress("Real-time video audio scan: " + formatSeconds(time) + " / " + formatSeconds(video.duration) + "; captured " + samples.length + " analysis windows...");
                 lastProgressAt = time;
             }
             await new Promise(resolve => setTimeout(resolve, 65));
         }
         video.pause();
-        const transcript = speechSession.status === "running"
-            ? await speechSession.stop()
-            : speechSession;
+        let transcript = { status: "unavailable", reason: "This browser does not support local audio recording for this video track.", transcript: "", chunks: [] };
+        if (recorder) {
+            const stopped = new Promise(resolve => recorder.addEventListener("stop", resolve, { once: true }));
+            recorder.stop();
+            await stopped;
+            const capturedBlob = new Blob(recordedChunks, { type: recorder.mimeType || "audio/webm" });
+            if (capturedBlob.size) {
+                onProgress("Decoding the locally captured video audio track for transcription...");
+                const decodedAudio = await context.decodeAudioData((await capturedBlob.arrayBuffer()).slice(0));
+                onProgress("Running the same local Whisper transcription pass on the synchronized video audio track...");
+                try { transcript = await transcribeDecodedAudioLocally(decodedAudio, onProgress); }
+                catch (error) { transcript = { status: "unavailable", reason: error.message || String(error), transcript: "", chunks: [] }; }
+            } else {
+                transcript.reason = "The browser recorder returned an empty audio stream.";
+            }
+        }
         onProgress(transcript.status === "completed"
-            ? "Video speech transcription completed; matching audio observations to frame timestamps..."
-            : "Video transcription unavailable or empty; continuing with synchronized acoustic measurements...");
-        source.disconnect(); analyser.disconnect(); silentOutput.disconnect(); speechDestination.disconnect();
+            ? "Video audio analysis and local transcription completed; aligning transcript/audio timestamps with video frames..."
+            : "Video audio signal analysis completed; local transcription unavailable: " + (transcript.reason || transcript.status));
         const averageRms = samples.length ? samples.reduce((sum, item) => sum + item.rms, 0) / samples.length : 0;
-        const active = samples.filter(item => item.rms > Math.max(0.00015, averageRms * 1.35)).slice(0, 14);
+        const active = samples.filter(item => item.rms > Math.max(0.00015, averageRms * 1.35)).slice(0, 20);
         const lines = [
-            "Video audio track: " + (samples.length ? "decoded and sampled" : "no samples captured") + ".",
-            "Audio samples: " + samples.length + "; average RMS: " + averageRms.toFixed(5) + ".",
-            "On-device speech transcription: " + (transcript.status === "completed"
-                ? "Language " + transcript.language + "; transcript: " + transcript.transcript
-                : "not produced (" + (transcript.reason || transcript.status || "unavailable") + "). No remote transcription fallback was used.")
+            "Video audio track: " + (samples.length ? "decoded and scanned during real-time playback" : "no samples captured") + ".",
+            "Audio analysis windows: " + samples.length + "; average RMS: " + averageRms.toFixed(5) + ".",
+            "Local speech transcription: " + (transcript.status === "completed" ? transcript.transcript : "not produced (" + (transcript.reason || transcript.status || "unavailable") + ").")
         ];
+        if (transcript.chunks && transcript.chunks.length) {
+            lines.push("Timestamped speech chunks:");
+            transcript.chunks.slice(0, 100).forEach(chunk => lines.push("- " + (Number.isFinite(chunk.start) ? formatSeconds(chunk.start) : "time unknown") + "–" + (Number.isFinite(chunk.end) ? formatSeconds(chunk.end) : "time unknown") + ": " + chunk.text));
+        }
         if (active.length) {
             lines.push("Notable audio moments:");
             active.forEach(item => lines.push("- " + formatSeconds(item.time) + ": RMS " + item.rms.toFixed(5) + ", peak " + item.peak.toFixed(5) + ", centroid " + item.centroidHz.toFixed(0) + " Hz."));
         } else {
             lines.push("No clear audio activity was measured; the video may be silent or have no audio track.");
         }
-        return { summary: lines.join("\n"), samples: samples };
+        return { summary: lines.join("\n"), samples: samples, transcript: transcript };
     } catch (error) {
         try { video.pause(); } catch (_) {}
-        return { summary: "Video audio analysis was unavailable in this browser: " + (error.message || String(error)), samples: [], warning: true };
+        return { summary: "Video audio analysis was unavailable in this browser: " + (error.message || String(error)), samples: [], warning: true, transcript: { status: "unavailable", reason: error.message || String(error) } };
+    } finally {
+        try { if (recorder && recorder.state !== "inactive") recorder.stop(); } catch (_) {}
+        try { if (source) source.disconnect(); } catch (_) {}
+        try { if (analyser) analyser.disconnect(); } catch (_) {}
+        try { if (silentOutput) silentOutput.disconnect(); } catch (_) {}
+        try { if (speechDestination) speechDestination.disconnect(); } catch (_) {}
     }
 }
 
 async function analyzeVideoFileLocally(file, onProgress) {
+    const startedAt = performance.now();
     onProgress("Opening MP4/video container and reading track metadata...");
     const objectUrl = URL.createObjectURL(file);
     const video = document.createElement("video");
@@ -2106,12 +2213,15 @@ async function analyzeVideoFileLocally(file, onProgress) {
         const duration = video.duration;
         const originalWidth = video.videoWidth;
         const originalHeight = video.videoHeight;
-        const frameInterval = Math.max(0.5, duration / 45);
+        // Sample up to 120 points across the full timeline, at least 1 second apart.
+        // Each sampled frame is decoded, scanned pixel-by-pixel, and sent through
+        // the local object detector; this is not a metadata-only or timer pass.
+        const frameInterval = Math.max(1, duration / 120);
         const frameTimes = [];
         for (let t = 0; t < duration; t += frameInterval) frameTimes.push(t);
         if (!frameTimes.length || frameTimes[frameTimes.length - 1] < duration - 0.1) frameTimes.push(Math.max(0, duration - 0.05));
         const canvas = document.createElement("canvas");
-        const scale = Math.min(1, 360 / Math.max(originalWidth, originalHeight));
+        const scale = Math.min(1, 640 / Math.max(originalWidth, originalHeight));
         canvas.width = Math.max(1, Math.round(originalWidth * scale));
         canvas.height = Math.max(1, Math.round(originalHeight * scale));
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -2121,7 +2231,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < frameTimes.length; index++) {
             await seekVideoTo(video, frameTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = analyzeImageCanvas(canvas);
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail));
+            const detections = await detectObjectsLocally(canvas, detail => onProgress("Frame " + (index + 1) + ": " + detail));
             const colour = features.averageColour;
             const colourChange = previousColour
                 ? Math.sqrt(colour.reduce((sum, value, i) => sum + Math.pow(value - previousColour[i], 2), 0))
@@ -2134,12 +2245,13 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 edgeChange: features.edgeChange,
                 averageColour: colour,
                 colourChange: colourChange,
-                brightnessChange: brightnessChange
+                brightnessChange: brightnessChange,
+                detections: detections
             });
             previousBrightness = features.meanBrightness;
             previousColour = colour;
             if (index % 6 === 0 || index === frameTimes.length - 1) {
-                onProgress("Decoding and analyzing video frame " + (index + 1) + " of " + frameTimes.length + " (" + formatSeconds(frameTimes[index]) + ")...");
+                onProgress("Decoded and analyzed video frame " + (index + 1) + " of " + frameTimes.length + " (" + formatSeconds(frameTimes[index]) + "); inspected " + features.totalPixels.toLocaleString() + " frame pixels and ran " + detections.length + " object detections...");
                 await mediaYield();
             }
         }
@@ -2161,7 +2273,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
         for (let index = 0; index < extraTimes.length; index++) {
             await seekVideoTo(video, extraTimes[index]);
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const features = analyzeImageCanvas(canvas);
+            const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail));
+            const detections = await detectObjectsLocally(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail));
             frames.push({
                 time: extraTimes[index],
                 brightness: features.meanBrightness,
@@ -2170,6 +2283,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 averageColour: features.averageColour,
                 colourChange: 0,
                 brightnessChange: 0,
+                detections: detections,
                 refined: true
             });
             if (index % 6 === 0 || index === extraTimes.length - 1) {
@@ -2190,6 +2304,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 visualChange: frame.colourChange.toFixed(1),
                 brightness: frame.brightness.toFixed(1),
                 edgeChange: frame.edgeChange.toFixed(1),
+                detectedObjects: (frame.detections || []).map(item => item.label + " (" + (item.score * 100).toFixed(0) + "%)"),
                 audioRms: nearestAudio ? nearestAudio.rms.toFixed(5) : "not captured"
             };
         });
@@ -2198,19 +2313,19 @@ async function analyzeVideoFileLocally(file, onProgress) {
             "Container file: " + file.name + ".",
             "Duration: " + duration.toFixed(2) + " seconds; original dimensions: " + originalWidth + " × " + originalHeight + ".",
             "Decoded " + frames.length + " sampled frames. Base interval was approximately " + frameInterval.toFixed(2) + " seconds, with up to 24 extra midpoint samples around large measured visual changes. This is adaptive sampling, not an inspection of every encoded frame.",
-            "Average frame brightness changes and edge measurements are visual signal features, not object labels or scene descriptions.",
+            "Each sampled frame was scanned pixel-by-pixel and passed through the local YOLOS-tiny object detector. Object labels are model predictions, not guaranteed facts.",
             audio.summary,
             "SYNCHRONIZED TIMELINE (visual frame paired with nearest audio measurement):"
         ];
         timeline.slice(0, 90).forEach(item => lines.push(
-            "- " + formatSeconds(item.time) + ": visual colour change " + item.visualChange + ", brightness " + item.brightness + ", edge-change score " + item.edgeChange + ", nearby audio RMS " + item.audioRms + "."
+            "- " + formatSeconds(item.time) + ": detected objects [" + (item.detectedObjects || []).join(", ") + "], visual colour change " + item.visualChange + ", brightness " + item.brightness + ", edge-change score " + item.edgeChange + ", nearby audio RMS " + item.audioRms + "."
         ));
-        lines.push("Limitations: No semantic object/action recognition is installed. Speech transcription and on-screen OCR are not generated unless a browser-local recognition engine is available; this build does not use a remote recognition service.");
+        lines.push("Limitations: The object detector only recognizes its trained object categories; it does not reliably understand actions, relationships, intent, or all scene context. Video transcription depends on the browser being able to record and decode its own local audio stream. No media is sent to Gemini or a remote transcription service.");
         return {
             kind: "video",
             processor: "Browser VideoEngine (HTMLMediaElement + LocalVisionEngine + Web Audio API)",
             summary: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS),
-            metadata: { duration: duration, width: originalWidth, height: originalHeight, frameSamples: frames.length, audioSamples: audio.samples.length },
+            metadata: { duration: duration, width: originalWidth, height: originalHeight, frameSamples: frames.length, audioSamples: audio.samples.length, objectDetections: frames.reduce((sum, frame) => sum + (frame.detections || []).length, 0), processingMs: Math.round(performance.now() - startedAt) },
             timeline: timeline.slice(0, 90)
         };
     } finally {
@@ -2339,13 +2454,8 @@ async function analyzeQueuedMediaLocally(items, progressTracker) {
             else result = await analyzeVideoFileLocally(item.file, onProgress);
         } catch (error) {
             const message = error && error.message ? error.message : String(error);
-            progressTracker.fail("Decoder limitation: " + item.name, message);
-            result = {
-                kind: item.kind,
-                processor: "Browser media decoder (incomplete)",
-                summary: "LOCAL MEDIA DECODING FAILED\nFile: " + item.name + "\nType: " + item.kind + "\nReason: " + message + "\nNo Gemini media analysis or remote transcription fallback was attempted.",
-                metadata: { analysisFailed: true, reason: message }
-            };
+            progressTracker.fail("Actual media processing failed: " + item.name, message);
+            throw new Error(item.name + " was not fully processed. " + message);
         }
 
         progressTracker.update("Translating measurements for " + item.name, "Converting decoded pixels, signal features and timestamps into a structured report for your text AI.");
@@ -2374,7 +2484,7 @@ async function analyzeQueuedMediaLocally(items, progressTracker) {
         });
         progressTracker.complete(
             "Media report ready: " + item.name,
-            saved ? result.processor + "; local analysis report saved." : result.processor + "; analysis completed, but browser storage did not confirm saving the report."
+            saved ? result.processor + "; report saved. Actual work: " + JSON.stringify(result.metadata || {}) : result.processor + "; analysis completed, but browser storage did not confirm saving the report. Actual work: " + JSON.stringify(result.metadata || {})
         );
     }
     return { reports: reports, memories: memories };
