@@ -1152,7 +1152,7 @@ function fileToBase64(file) {
 // Original image/audio/video files are kept in IndexedDB on this device,
 // not uploaded to Google Drive. IndexedDB stores binary Blobs without base64 inflation.
 const LOCAL_MEDIA_DB_NAME = "AIHubLocalMediaDatabase";
-const LOCAL_MEDIA_DB_VERSION = 2;
+const LOCAL_MEDIA_DB_VERSION = 3;
 let localMediaDatabasePromise = null;
 
 function openLocalMediaDatabase() {
@@ -1164,6 +1164,7 @@ function openLocalMediaDatabase() {
             const db = request.result;
             if (!db.objectStoreNames.contains("mediaFiles")) db.createObjectStore("mediaFiles", { keyPath: "id" });
             if (!db.objectStoreNames.contains("mediaReports")) db.createObjectStore("mediaReports", { keyPath: "attachmentId" });
+            if (!db.objectStoreNames.contains("mediaEvidenceChunks")) db.createObjectStore("mediaEvidenceChunks", { keyPath: "id" });
         };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error || new Error("Could not open local media storage."));
@@ -1173,6 +1174,92 @@ function openLocalMediaDatabase() {
         throw error;
     });
     return localMediaDatabasePromise;
+}
+
+// Large pixel/frame evidence is archived locally in bounded IndexedDB records.
+// It is never concatenated into one Apps Script request or one model prompt.
+const MEDIA_EVIDENCE_CHUNK_CHARS = 180000;
+const MEDIA_EVIDENCE_ARCHIVE_TARGET_CHARS = 1000000000; // target only; browser quota is authoritative
+
+async function saveMediaEvidenceObjectInChunks(attachmentId, evidenceType, itemIndex, value) {
+    const db = await openLocalMediaDatabase();
+    const serialized = JSON.stringify(value);
+    const partCount = Math.max(1, Math.ceil(serialized.length / MEDIA_EVIDENCE_CHUNK_CHARS));
+    const records = [];
+    for (let part = 0; part < partCount; part++) {
+        const textPart = serialized.slice(part * MEDIA_EVIDENCE_CHUNK_CHARS, (part + 1) * MEDIA_EVIDENCE_CHUNK_CHARS);
+        records.push({
+            id: [attachmentId, evidenceType, String(itemIndex), String(part)].join(':'),
+            attachmentId: attachmentId,
+            evidenceType: evidenceType,
+            itemIndex: Number(itemIndex),
+            partIndex: part,
+            partCount: partCount,
+            text: textPart,
+            characterCount: textPart.length,
+            savedAt: Date.now()
+        });
+    }
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaEvidenceChunks", "readwrite");
+        const store = tx.objectStore("mediaEvidenceChunks");
+        records.forEach(record => store.put(record));
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Could not save a media evidence chunk."));
+        tx.onabort = () => reject(tx.error || new Error("Media evidence chunk save was cancelled."));
+    });
+    return {
+        evidenceType: evidenceType,
+        itemIndex: Number(itemIndex),
+        characterCount: serialized.length,
+        chunkCharacters: MEDIA_EVIDENCE_CHUNK_CHARS,
+        chunkParts: partCount,
+        storage: "IndexedDB on this device",
+        complete: true
+    };
+}
+
+async function readMediaEvidenceObjectFromChunks(attachmentId, evidenceType, itemIndex) {
+    const db = await openLocalMediaDatabase();
+    const all = await new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaEvidenceChunks", "readonly");
+        const request = tx.objectStore("mediaEvidenceChunks").getAll();
+        request.onsuccess = () => resolve(request.result || []);
+        request.onerror = () => reject(request.error || new Error("Could not read media evidence chunks."));
+    });
+    const matching = all.filter(item => item.attachmentId === attachmentId && item.evidenceType === evidenceType && Number(item.itemIndex) === Number(itemIndex))
+        .sort((a, b) => a.partIndex - b.partIndex);
+    if (!matching.length) return null;
+    const expected = Number(matching[0].partCount || 0);
+    if (matching.length !== expected || matching.some((part, index) => part.partIndex !== index)) {
+        throw new Error("The local evidence archive is incomplete for " + evidenceType + " item " + itemIndex + ".");
+    }
+    return JSON.parse(matching.map(part => part.text).join(""));
+}
+
+async function deleteMediaEvidenceChunks(attachmentId) {
+    const db = await openLocalMediaDatabase();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaEvidenceChunks", "readwrite");
+        const store = tx.objectStore("mediaEvidenceChunks");
+        const request = store.getAll();
+        request.onsuccess = () => (request.result || []).forEach(record => {
+            if (record.attachmentId === attachmentId) store.delete(record.id);
+        });
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Could not clear old media evidence chunks."));
+    });
+}
+
+async function getLocalMediaStorageEstimate() {
+    if (!navigator.storage || typeof navigator.storage.estimate !== "function") return { supported: false };
+    const estimate = await navigator.storage.estimate();
+    return {
+        supported: true,
+        usage: Number(estimate.usage || 0),
+        quota: Number(estimate.quota || 0),
+        available: Math.max(0, Number(estimate.quota || 0) - Number(estimate.usage || 0))
+    };
 }
 
 async function saveLocalMediaFile(id, file) {
@@ -1381,7 +1468,7 @@ attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.ta
 // Image/audio/video bytes are decoded in the browser. No Gemini media-analysis
 // request is made. Reports contain measured observations, not guessed labels.
 
-const MEDIA_ANALYSIS_VERSION = "5.0.0";
+const MEDIA_ANALYSIS_VERSION = "6.0.0";
 const MEDIA_MEMORY_KEY = "ai_hub_media_memory_v1";
 const MEDIA_MEMORY_MAX_RECORDS = 30;
 const MEDIA_REPORT_MAX_CHARS = 36000;
@@ -2691,7 +2778,7 @@ async function analyzeVideoAudioTrack(video, onProgress) {
     }
 }
 
-async function analyzeVideoFileLocally(file, onProgress) {
+async function analyzeVideoFileLocally(file, onProgress, attachmentId) {
     const startedAt = performance.now();
     onProgress("Opening MP4/video container and reading track metadata...");
     const objectUrl = URL.createObjectURL(file);
@@ -2723,6 +2810,7 @@ async function analyzeVideoFileLocally(file, onProgress) {
         canvas.height = Math.max(1, Math.round(originalHeight * scale));
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         const frames = [];
+        const frameEvidenceManifest = [];
         let previousBrightness = null;
         let previousColour = null;
         for (let index = 0; index < frameTimes.length; index++) {
@@ -2735,18 +2823,13 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 ? Math.sqrt(colour.reduce((sum, value, i) => sum + Math.pow(value - previousColour[i], 2), 0))
                 : 0;
             const brightnessChange = previousBrightness === null ? 0 : Math.abs(features.meanBrightness - previousBrightness);
+            const frameArchive = await saveMediaEvidenceObjectInChunks(attachmentId, "video-frame-evidence", index, { pixelArray: features.pixelArray, regions: features.regions, palette: features.palette });
+            frameEvidenceManifest.push({ time: frameTimes[index], frameIndex: index, pixelCount: Number(features.pixelArray.representedPixels || 0), runCount: Number(features.pixelArray.runCount || 0), archive: frameArchive });
             frames.push({
-                time: frameTimes[index],
-                brightness: features.meanBrightness,
-                contrast: features.contrast,
-                edgeChange: features.edgeChange,
-                averageColour: colour,
-                colourChange: colourChange,
-                brightnessChange: brightnessChange,
-                detections: detections,
-                colorRegions: features.regions,
-                colorPalette: features.palette,
-                pixelArray: features.pixelArray,
+                time: frameTimes[index], brightness: features.meanBrightness, contrast: features.contrast,
+                edgeChange: features.edgeChange, averageColour: colour, colourChange: colourChange,
+                brightnessChange: brightnessChange, detections: detections,
+                colorRegions: features.regions.slice(0, 30), colorPalette: features.palette.slice(0, 40),
                 regionCount: features.colorSegmentation.regionCount
             });
             previousBrightness = features.meanBrightness;
@@ -2776,20 +2859,15 @@ async function analyzeVideoFileLocally(file, onProgress) {
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
             const features = await analyzeImageCanvas(canvas, detail => onProgress("Refinement frame " + (index + 1) + ": " + detail), { maxRegionRecords: canvas.width * canvas.height, minReportedRegionPixels: 1, regionMapCharLimit: 0 });
             const detections = [];
+            const archiveIndex = frameEvidenceManifest.length;
+            const frameArchive = await saveMediaEvidenceObjectInChunks(attachmentId, "video-frame-evidence", archiveIndex, { pixelArray: features.pixelArray, regions: features.regions, palette: features.palette });
+            frameEvidenceManifest.push({ time: extraTimes[index], frameIndex: archiveIndex, refined: true, pixelCount: Number(features.pixelArray.representedPixels || 0), runCount: Number(features.pixelArray.runCount || 0), archive: frameArchive });
             frames.push({
-                time: extraTimes[index],
-                brightness: features.meanBrightness,
-                contrast: features.contrast,
-                edgeChange: features.edgeChange,
-                averageColour: features.averageColour,
-                colourChange: 0,
-                brightnessChange: 0,
-                detections: detections,
-                colorRegions: features.regions,
-                colorPalette: features.palette,
-                pixelArray: features.pixelArray,
-                regionCount: features.colorSegmentation.regionCount,
-                refined: true
+                time: extraTimes[index], brightness: features.meanBrightness, contrast: features.contrast,
+                edgeChange: features.edgeChange, averageColour: features.averageColour,
+                colourChange: 0, brightnessChange: 0, detections: detections,
+                colorRegions: features.regions.slice(0, 30), colorPalette: features.palette.slice(0, 40),
+                regionCount: features.colorSegmentation.regionCount, refined: true
             });
             if (index % 6 === 0 || index === extraTimes.length - 1) {
                 onProgress("Refining fast-changing video sections " + (index + 1) + " of " + extraTimes.length + "...");
@@ -2845,7 +2923,8 @@ async function analyzeVideoFileLocally(file, onProgress) {
                 framesAnalyzed: frames.length,
                 refinedFrames: frames.filter(frame => frame.refined).length,
                     frameColourRegions: frames.map(frame => ({ time: frame.time, regionCount: frame.regionCount || 0, regions: frame.colorRegions || [], palette: frame.colorPalette || [] })),
-                framePixelArrays: frames.map(frame => ({ time: frame.time, refined: Boolean(frame.refined), pixelArray: frame.pixelArray })),
+                framePixelArrays: [],
+                frameEvidenceManifest: frameEvidenceManifest,
                 audioWindowCount: audio.samples.length,
                 audioAverageRms: audio.samples.length ? audio.samples.reduce((sum, item) => sum + item.rms, 0) / audio.samples.length : null,
                 audioPitchToneMarkCount: Number(audio.measurements && audio.measurements.pitchToneMarkCount || 0),
@@ -3337,9 +3416,10 @@ function translateVideoMeasurements(result, onProgress) {
             audioPitchToneMarkCount: Number(m.audioPitchToneMarkCount || audioPitchToneMarks.length),
             audioPitchToneMarks: audioPitchToneMarks,
             frameColourRegions: Array.isArray(m.frameColourRegions) ? m.frameColourRegions : [],
-            framePixelArrays: Array.isArray(m.framePixelArrays) ? m.framePixelArrays : []
+            framePixelArrays: [],
+            frameEvidenceManifest: Array.isArray(m.frameEvidenceManifest) ? m.frameEvidenceManifest : []
         },
-        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, videoAudioPitchToneMarksTranslated: audioPitchToneMarks.length, transcriptChunks: speechChunks.length, framePixelArraysTranslated: Array.isArray(m.framePixelArrays) ? m.framePixelArrays.length : 0, videoPixelsTranslated: (m.framePixelArrays || []).reduce((sum, frame) => sum + Number(frame.pixelArray && frame.pixelArray.representedPixels || 0), 0) },
+        translationStats: { observationCount: observations.length, timelinePointsTranslated: timeline.length, videoAudioPitchToneMarksTranslated: audioPitchToneMarks.length, transcriptChunks: speechChunks.length, framePixelArraysArchivedLocally: Array.isArray(m.frameEvidenceManifest) ? m.frameEvidenceManifest.length : 0, videoPixelsArchivedLocally: (m.frameEvidenceManifest || []).reduce((sum, frame) => sum + Number(frame.pixelCount || 0), 0) },
         reportText: lines.join("\n").slice(0, MEDIA_REPORT_MAX_CHARS)
     };
 }
@@ -3364,8 +3444,13 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
     const reports = {};
     const memories = [];
     const mediaItems = items.filter(item => ["image", "audio", "video"].includes(item.kind));
+    const storageEstimate = await getLocalMediaStorageEstimate();
+    if (storageEstimate.supported && storageEstimate.available < 64 * 1024 * 1024) {
+        throw new Error("Browser storage has less than 64 MB estimated free space. Free device/browser storage before analyzing large media; a 1-billion-character archive is a target, not guaranteed browser quota.");
+    }
     for (let index = 0; index < mediaItems.length; index++) {
         const item = mediaItems[index];
+        await deleteMediaEvidenceChunks(item.id);
         progressTracker.update("Verifying original media storage: " + item.name, "Checking that the original file was actually written to this browser's IndexedDB during attachment upload.");
         const onProgress = detail => progressTracker.detail(detail);
         let result;
@@ -3379,7 +3464,7 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
             progressTracker.update("STEP 1 — Identify and decode " + item.kind + ": " + item.name, "Reading native dimensions or audio track properties before any interpretation.");
             if (item.kind === "image") result = await analyzeImageFileLocally(sourceRecord.blob, onProgress);
             else if (item.kind === "audio") result = await analyzeAudioFileLocally(sourceRecord.blob, onProgress);
-            else result = await analyzeVideoFileLocally(sourceRecord.blob, onProgress);
+            else result = await analyzeVideoFileLocally(sourceRecord.blob, onProgress, item.id);
         } catch (error) {
             const message = error && error.message ? error.message : String(error);
             progressTracker.fail("Actual media processing failed: " + item.name, message);
@@ -3394,6 +3479,12 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
             progressTracker.fail("Media translation failed: " + item.name, error.message || String(error));
             throw new Error("The media was analyzed, but its results could not be translated: " + (error.message || String(error)));
         }
+        let localPixelArchive = null;
+        if (translated.kind === "image" && translated.sourceMeasurements && translated.sourceMeasurements.pixelArray) {
+            localPixelArchive = await saveMediaEvidenceObjectInChunks(item.id, "image-pixels", 0, translated.sourceMeasurements.pixelArray);
+            translated.sourceMeasurements.pixelArray = null;
+            translated.sourceMeasurements.pixelArrayArchive = localPixelArchive;
+        }
         const report = {
             attachmentId: item.id,
             name: item.name,
@@ -3406,15 +3497,17 @@ async function analyzeQueuedMediaLocally(items, progressTracker, userQuestion = 
             metadata: result.metadata || {},
             timeline: translated.timeline || [],
             transcription: translated.transcript || null,
-            sourceStoredLocally: true
+            sourceStoredLocally: true,
+            pixelEvidenceArchive: localPixelArchive,
+            frameEvidenceManifest: translated.sourceMeasurements && translated.sourceMeasurements.frameEvidenceManifest || []
         };
         reports[item.id] = report;
         memories.push(report);
 
-        const pixelReceipt = translated.kind === "image" && translated.sourceMeasurements && translated.sourceMeasurements.pixelArray
-            ? " Complete pixel grid: " + translated.sourceMeasurements.pixelArray.representedPixels.toLocaleString() + " pixels in " + translated.sourceMeasurements.pixelArray.runCount.toLocaleString() + " exact-colour/region runs; " + translated.sourceMeasurements.pixelArray.singletonPixelRuns.toLocaleString() + " singleton pixels."
-            : (translated.kind === "video" ? " Complete pixel grids are retained for " + (Array.isArray(translated.sourceMeasurements.framePixelArrays) ? translated.sourceMeasurements.framePixelArrays.length : 0) + " sampled frames." : "");
-        progressTracker.update("Saving processed and translated media memory for " + item.name, "Writing the complete per-pixel/per-frame arrays, connected-region acceleration records, pitch/tone records, timeline, transcript reference and original-file ID to IndexedDB." + pixelReceipt);
+        const pixelReceipt = translated.kind === "image" && localPixelArchive
+            ? " Complete image pixel grid archived locally in " + localPixelArchive.chunkParts + " bounded chunks (" + localPixelArchive.characterCount.toLocaleString() + " characters)."
+            : (translated.kind === "video" ? " Complete pixel grids archived locally for " + (translated.sourceMeasurements.frameEvidenceManifest || []).length + " sampled frames; raw arrays are not placed in the model prompt." : "");
+        progressTracker.update("Saving processed and translated media memory for " + item.name, "Writing complete pixel/frame arrays as bounded IndexedDB evidence chunks, plus connected-region acceleration records, pitch/tone records, timeline, transcript reference and original-file ID." + pixelReceipt);
         let saved = false;
         let saveError = "";
         try {
@@ -4748,7 +4841,7 @@ async function handleSendOnce() {
         );
 
         if (Object.keys(clientMediaReports).length || mediaMemoryContext) {
-            updateRequestProgress("STEP 4 — Handing translated media data to your personal AI", "Sending every pixel in the lossless row/frame arrays, the connected-region acceleration records, exact HEX shades, timestamps, pitch/tone data and relevant previous media memories. No singleton pixel is discarded.");
+            updateRequestProgress("STEP 4 — Handing translated media data to your personal AI", "Sending bounded summaries, connected-region records, exact HEX measurements, timestamps, pitch/tone data and archive receipts. Complete raw pixel/frame arrays remain in local IndexedDB; they are not falsely counted as sent to the model.");
         }
         updateRequestProgress("Personal AI interpreting the request", "The selected personal model is receiving the user's question together with the translated evidence. Waiting for the actual model response.");
         const data = await apiRequest({
@@ -4803,11 +4896,14 @@ async function handleSendOnce() {
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
             const handoffCoverage = (data.attachmentInfo || []).map(info => {
                 const parts = [];
-                if (Number.isFinite(info.imagePixelsAvailable)) parts.push("pixels " + Number(info.imagePixelsIncluded || 0) + "/" + info.imagePixelsAvailable + " handed off");
+                if (Number.isFinite(info.imagePixelsAvailable)) parts.push("pixels " + Number(info.imagePixelsIncluded || 0) + "/" + info.imagePixelsAvailable + " sent to model");
+                if (Number(info.imagePixelsArchivedLocally || 0) > 0) parts.push(Number(info.imagePixelsArchivedLocally).toLocaleString() + " image pixels archived locally");
                 if (Number.isFinite(info.imagePixelRunsAvailable)) parts.push("pixel runs " + Number(info.imagePixelRunsIncluded || 0) + "/" + info.imagePixelRunsAvailable + " handed off");
                 if (Number.isFinite(info.imageRegionRecordsAvailable)) parts.push("image regions " + Number(info.imageRegionRecordsIncluded || 0) + "/" + info.imageRegionRecordsAvailable + " handed off");
-                if (Number.isFinite(info.videoFrameArraysAvailable)) parts.push("frame pixel arrays " + Number(info.videoFrameArraysIncluded || 0) + "/" + info.videoFrameArraysAvailable + " handed off");
-                if (Number.isFinite(info.videoPixelsAvailable)) parts.push("video pixels " + Number(info.videoPixelsIncluded || 0) + "/" + info.videoPixelsAvailable + " handed off");
+                if (Number.isFinite(info.videoFrameArraysAvailable)) parts.push("frame arrays " + Number(info.videoFrameArraysIncluded || 0) + "/" + info.videoFrameArraysAvailable + " sent to model");
+                if (Number(info.videoFrameArraysArchivedLocally || 0) > 0) parts.push(Number(info.videoFrameArraysArchivedLocally).toLocaleString() + " frame arrays archived locally");
+                if (Number.isFinite(info.videoPixelsAvailable)) parts.push("video pixels " + Number(info.videoPixelsIncluded || 0) + "/" + info.videoPixelsAvailable + " sent to model");
+                if (Number(info.videoPixelsArchivedLocally || 0) > 0) parts.push(Number(info.videoPixelsArchivedLocally).toLocaleString() + " video pixels archived locally");
                 if (Number.isFinite(info.audioPitchToneMarksAvailable)) parts.push("pitch/tone marks " + Number(info.audioPitchToneMarksIncluded || 0) + "/" + info.audioPitchToneMarksAvailable + " handed off");
                 if (Number.isFinite(info.timelinePointsAvailable)) parts.push("timeline points " + Number(info.timelinePointsIncluded || 0) + "/" + info.timelinePointsAvailable + " handed off");
                 if (Number.isFinite(info.videoFrameRecordsAvailable)) parts.push("video frame records " + Number(info.videoFrameRecordsIncluded || 0) + "/" + info.videoFrameRecordsAvailable + " handed off");
