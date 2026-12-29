@@ -457,7 +457,7 @@ const DAILY_LIMIT = Number.MAX_SAFE_INTEGER;
 const LOCAL_MODEL_ID = "browser-local-qwen-0.5b";
 const LOCAL_MODEL_LABEL = "Browser Local Qwen 2.5 0.5B · 4-bit";
 const LOCAL_MODEL_INPUT_TOKEN_BUDGET = 12288;
-const LOCAL_MODEL_OUTPUT_TOKEN_BUDGET = 1024;
+const LOCAL_MODEL_OUTPUT_TOKEN_BUDGET = 8192;
 const STATUS_REFRESH_INTERVAL = 30 * 60 * 1000;
 
 
@@ -738,7 +738,9 @@ function detectDeviceProfile() {
 function getEffectiveLocalContextBudget() {
     const selected = ramBudgetSelect ? ramBudgetSelect.value : "auto";
     const inputTokens = selected === "auto" ? Number(deviceProfile.contextTokens || 2048) : Number(selected);
-    const outputTokens = inputTokens <= 2048 ? 384 : inputTokens <= 4096 ? 512 : inputTokens <= 8192 ? 768 : 1024;
+    // The output ceiling is independent of the selected input-context size.
+    // Qwen 2.5 supports a much larger generation budget than the old 384-token cap.
+    const outputTokens = LOCAL_MODEL_OUTPUT_TOKEN_BUDGET;
     return { inputTokens: Math.max(1024, Math.min(12288, inputTokens)), outputTokens: outputTokens };
 }
 
@@ -748,8 +750,8 @@ function updateDeviceProfileDisplay() {
     const storageText = deviceProfile.storageQuotaBytes
         ? " · Storage " + (deviceProfile.storageUsageBytes / 1073741824).toFixed(1) + "/" + (deviceProfile.storageQuotaBytes / 1073741824).toFixed(1) + " GB"
         : "";
-    deviceProfileStatus.textContent = ramText + " · " + budget.inputTokens.toLocaleString() + " tokens" + storageText;
-    deviceProfileStatus.title = "Estimated device RAM: " + (deviceProfile.reportedRamGB ? "about " + deviceProfile.reportedRamGB + " GB" : "not exposed by browser") + ". Hardware threads: " + (deviceProfile.hardwareThreads || "unknown") + ". Browser storage used/quota: " + (deviceProfile.storageQuotaBytes ? ((deviceProfile.storageUsageBytes / 1073741824).toFixed(2) + "/" + (deviceProfile.storageQuotaBytes / 1073741824).toFixed(2) + " GB") : "unavailable") + ". Context setting: " + budget.inputTokens.toLocaleString() + " tokens. The browser does not expose guaranteed free physical RAM; this is an estimate, not an exact memory allocation.";
+    deviceProfileStatus.textContent = ramText + " · " + budget.inputTokens.toLocaleString() + " input · ≤" + budget.outputTokens.toLocaleString() + " output" + storageText;
+    deviceProfileStatus.title = "Estimated device RAM: " + (deviceProfile.reportedRamGB ? "about " + deviceProfile.reportedRamGB + " GB" : "not exposed by browser") + ". Hardware threads: " + (deviceProfile.hardwareThreads || "unknown") + ". Browser storage used/quota: " + (deviceProfile.storageQuotaBytes ? ((deviceProfile.storageUsageBytes / 1073741824).toFixed(2) + "/" + (deviceProfile.storageQuotaBytes / 1073741824).toFixed(2) + " GB") : "unavailable") + ". Input context budget: " + budget.inputTokens.toLocaleString() + " tokens. Maximum new output: " + budget.outputTokens.toLocaleString() + " tokens (the model may finish earlier). The browser does not expose guaranteed free physical RAM; this is an estimate, not an exact memory allocation.";
 }
 
 async function refreshDeviceStorageProfile() {
@@ -4979,7 +4981,8 @@ let generator = null;
 let actualDevice = "wasm";
 const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
 let INPUT_TOKEN_BUDGET = 2048;
-let OUTPUT_TOKEN_BUDGET = 512;
+const MAX_OUTPUT_TOKEN_BUDGET = 8192;
+let OUTPUT_TOKEN_BUDGET = MAX_OUTPUT_TOKEN_BUDGET;
 
 function send(id, type, extra) {
   self.postMessage(Object.assign({ id: id, type: type }, extra || {}));
@@ -5090,7 +5093,7 @@ self.onmessage = async function(event) {
     if (data.type === "generate") {
       if (!generator) await loadModel(id);
       INPUT_TOKEN_BUDGET = Math.max(1024, Math.min(12288, Number(data.inputTokenBudget || INPUT_TOKEN_BUDGET)));
-      OUTPUT_TOKEN_BUDGET = Math.max(128, Math.min(2048, Number(data.outputTokenBudget || OUTPUT_TOKEN_BUDGET)));
+      OUTPUT_TOKEN_BUDGET = Math.max(128, Math.min(MAX_OUTPUT_TOKEN_BUDGET, Number(data.outputTokenBudget || OUTPUT_TOKEN_BUDGET)));
       const prepared = trimMessages(data.messages || []);
       let streamed = "";
       const streamer = new TextStreamer(generator.tokenizer, {
