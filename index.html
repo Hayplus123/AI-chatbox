@@ -140,6 +140,22 @@
             background: transparent;
         }
         .ai-code-block .hljs { background: transparent; }
+        body.ai-file-dragging::after {
+            content: "Drop an image or file to attach";
+            position: fixed;
+            z-index: 250;
+            inset: 12px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: 3px dashed #60a5fa;
+            border-radius: 1rem;
+            background: rgba(15, 23, 42, .88);
+            color: #dbeafe;
+            font-size: clamp(1rem, 3vw, 1.6rem);
+            font-weight: 700;
+            pointer-events: none;
+        }
         .ai-progress-status {
             display: flex;
             align-items: center;
@@ -594,7 +610,7 @@ let chatInitializationPromise = null;
 let pendingInstantChatMessages = [];
 const chatTitleRequests = new Set();
 const CHAT_DATABASE_NAME = "AIHubLocalChatDatabase";
-const CHAT_DATABASE_VERSION = 1;
+const CHAT_DATABASE_VERSION = 2;
 let isSending = false;
 let attachmentQueue = [];
 let attachmentUploading = false;
@@ -1762,6 +1778,63 @@ async function uploadSelectedFiles(fileList) {
 
 attachBtn.addEventListener("click", () => attachmentInput.click());
 attachmentInput.addEventListener("change", event => uploadSelectedFiles(event.target.files));
+
+function hasFileDrag(event) {
+    const types = event && event.dataTransfer && event.dataTransfer.types;
+    return Boolean(types && Array.from(types).includes("Files"));
+}
+
+document.addEventListener("dragenter", event => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    document.body.classList.add("ai-file-dragging");
+}, true);
+
+document.addEventListener("dragover", event => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    document.body.classList.add("ai-file-dragging");
+}, true);
+
+document.addEventListener("dragleave", event => {
+    if (!hasFileDrag(event)) return;
+    if (!event.relatedTarget || event.clientX <= 0 || event.clientY <= 0 ||
+        event.clientX >= window.innerWidth || event.clientY >= window.innerHeight) {
+        document.body.classList.remove("ai-file-dragging");
+    }
+}, true);
+
+document.addEventListener("drop", event => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    document.body.classList.remove("ai-file-dragging");
+    const files = Array.from(event.dataTransfer && event.dataTransfer.files || []);
+    if (files.length) uploadSelectedFiles(files);
+}, true);
+
+document.addEventListener("paste", event => {
+    const clipboardItems = Array.from(event.clipboardData && event.clipboardData.items || []);
+    const imageFiles = [];
+    clipboardItems.forEach((item, index) => {
+        if (!item || item.kind !== "file" || !String(item.type || "").startsWith("image/")) return;
+        const blob = item.getAsFile();
+        if (!blob) return;
+        const extension = (String(blob.type || "image/png").split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+        const name = "pasted-image-" + new Date().toISOString().replace(/[:.]/g, "-") + (index ? "-" + index : "") + "." + extension;
+        let file;
+        try {
+            file = new File([blob], name, { type: blob.type || "image/png", lastModified: Date.now() });
+        } catch (_) {
+            file = blob;
+            try { Object.defineProperty(file, "name", { value: name }); } catch (ignored) {}
+        }
+        imageFiles.push(file);
+    });
+    if (!imageFiles.length) return;
+    event.preventDefault();
+    uploadSelectedFiles(imageFiles);
+});
 
 
 // ====================================================
@@ -3720,6 +3793,15 @@ function createAssistantProgressTracker(messageWrapper, query = "", model = "", 
             target.detail = String(detail || "");
             render();
         },
+        resetStream(detail = "The previous incomplete output was discarded; the automatic retry is starting with a fresh model worker.", preservedText = "") {
+            const preserved = String(preservedText || "");
+            livePreview = preserved.replace(/\s+/g, " ").slice(-180);
+            generatedCharacters = preserved.length;
+            lastStreamAt = Date.now();
+            activeDetail = String(detail || "");
+            if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].detail = activeDetail;
+            render();
+        },
         stream(text, tokenCount) {
             const outputText = String(text || "");
             generatedCharacters = Math.max(generatedCharacters, Number(tokenCount) || outputText.length);
@@ -4566,6 +4648,12 @@ function openChatDatabase() {
                 const store = db.createObjectStore("chats", { keyPath: "id" });
                 store.createIndex("updatedAt", "updatedAt", { unique: false });
             }
+            // Version 2 adds a durable queue for non-answer work. Existing chats
+            // are preserved; this is an additive IndexedDB upgrade only.
+            if (!db.objectStoreNames.contains("passiveTasks")) {
+                const tasks = db.createObjectStore("passiveTasks", { keyPath: "id" });
+                tasks.createIndex("createdAt", "createdAt", { unique: false });
+            }
         };
         request.onsuccess = () => {
             chatDatabase = request.result;
@@ -4651,6 +4739,229 @@ function persistChatRecord(chat) {
     });
     return chatWriteQueue;
 }
+
+
+
+// ====================================================
+// PASSIVE BACKGROUND WORK QUEUE
+// Answer generation stays in the foreground. Drive/Sheets saving, web-source
+// archiving, and knowledge categorization are queued in IndexedDB and run only
+// when no foreground request is active. The queue survives page refreshes.
+// ====================================================
+
+let passiveWorkDrainTimer = null;
+let passiveWorkDrainRunning = false;
+let passiveWorkMemoryFallback = [];
+
+function makePassiveWorkId() {
+    return (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : "passive-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+}
+
+async function enqueuePassiveWorkTask(task) {
+    const entry = Object.assign({
+        id: makePassiveWorkId(),
+        createdAt: new Date().toISOString(),
+        attempts: 0,
+        nextAttemptAt: 0,
+        turnSaved: false,
+        answerKey: ""
+    }, task || {});
+    try {
+        const db = await openChatDatabase();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readwrite");
+            tx.objectStore("passiveTasks").put(entry);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error("Could not queue background work."));
+            tx.onabort = () => reject(tx.error || new Error("Background work queue write was interrupted."));
+        });
+    } catch (error) {
+        console.warn("Persistent passive queue unavailable; keeping this task in memory:", error);
+        passiveWorkMemoryFallback.push(entry);
+    }
+    schedulePassiveWorkDrain(3500);
+    return entry.id;
+}
+
+async function getNextPassiveWorkTask() {
+    try {
+        const db = await openChatDatabase();
+        const stored = await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readonly");
+            const request = tx.objectStore("passiveTasks").getAll();
+            request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result : []);
+            request.onerror = () => reject(request.error || new Error("Could not read background work queue."));
+        });
+        const ready = stored.filter(item => Number(item.nextAttemptAt || 0) <= Date.now())
+            .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+        if (ready.length) return ready[0];
+        if (stored.length) {
+            const nextTime = Math.min(...stored.map(item => Number(item.nextAttemptAt || 0)).filter(value => value > Date.now()));
+            if (Number.isFinite(nextTime)) schedulePassiveWorkDrain(Math.max(3000, nextTime - Date.now()));
+        }
+    } catch (error) {
+        console.warn("Could not read persistent passive queue:", error);
+    }
+    if (passiveWorkMemoryFallback.length) return passiveWorkMemoryFallback[0];
+    return null;
+}
+
+async function updatePassiveWorkTask(task) {
+    if (!task || !task.id) return;
+    try {
+        const db = await openChatDatabase();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readwrite");
+            const store = tx.objectStore("passiveTasks");
+            const getRequest = store.get(task.id);
+            getRequest.onsuccess = () => {
+                // Preserve retry counters, creation time and archive metadata
+                // when an archive-only item becomes a complete chat task.
+                store.put(Object.assign({}, getRequest.result || {}, task));
+            };
+            getRequest.onerror = () => reject(getRequest.error || new Error("Could not read background work before updating it."));
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error("Could not update background task."));
+            tx.onabort = () => reject(tx.error || new Error("Background work update was interrupted."));
+        });
+    } catch (error) {
+        const index = passiveWorkMemoryFallback.findIndex(item => item.id === task.id);
+        if (index >= 0) passiveWorkMemoryFallback[index] = Object.assign({}, passiveWorkMemoryFallback[index], task);
+        else passiveWorkMemoryFallback.push(task);
+    }
+}
+async function deletePassiveWorkTask(taskId) {
+    if (!taskId) return;
+    try {
+        const db = await openChatDatabase();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readwrite");
+            tx.objectStore("passiveTasks").delete(taskId);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error("Could not remove completed background work."));
+        });
+    } catch (error) {
+        console.warn("Could not remove persisted background task:", error);
+    }
+    passiveWorkMemoryFallback = passiveWorkMemoryFallback.filter(item => item.id !== taskId);
+}
+
+function schedulePassiveWorkDrain(delayMs = 5000) {
+    if (passiveWorkDrainTimer) clearTimeout(passiveWorkDrainTimer);
+    passiveWorkDrainTimer = setTimeout(() => {
+        passiveWorkDrainTimer = null;
+        drainPassiveWorkQueue().catch(error => console.warn("Passive work queue paused:", error));
+    }, Math.max(1000, Number(delayMs) || 5000));
+}
+
+async function processPassiveWorkTask(task) {
+    if (!task || !["learn-turn", "archive-web"].includes(task.kind)) throw new Error("Unknown background task type.");
+
+    // Web evidence is queued as soon as retrieval finishes. If generation later
+    // fails or the tab closes, this archive-only task still survives and runs.
+    if (task.kind === "archive-web") {
+        const archived = await apiRequest({
+            action: "passiveLearnKnowledge",
+            query: String(task.webQuery || task.query || "").slice(0, 1000),
+            answer: "",
+            route: String(task.route || "web-research"),
+            answerKey: "",
+            trainingMatches: [],
+            webQuery: String(task.webQuery || task.query || "").slice(0, 400),
+            webContext: String(task.webContext || "").slice(0, 14000),
+            searchSource: String(task.searchSource || "Public web search")
+        });
+        if (!archived || archived.ok !== true) throw new Error(archived && archived.error ? archived.error : "The public-source archive was not confirmed.");
+        if (memoryStatus && !isSending) {
+            memoryStatus.innerText = archived.webKnowledgeKey ? "Background: web source archived" : "Background: web archive checked";
+            memoryStatus.className = "text-xs bg-green-900/30 text-green-300 px-3 py-2 rounded-full";
+        }
+        return;
+    }
+
+    if (!task.turnSaved) {
+        const saveAction = task.model && task.model !== LOCAL_MODEL_ID ? "saveHostedChatTurn" : "saveLocalChatTurn";
+        const saved = await apiRequest({
+            action: saveAction,
+            messages: Array.isArray(task.messages) ? task.messages : [{ role: "user", content: String(task.query || "") }],
+            reply: String(task.reply || ""),
+            model: String(task.model || LOCAL_MODEL_ID),
+            knowledgeRoute: String(task.route || "general-knowledge"),
+            workflowPlan: task.workflowPlan || null
+        });
+        if (!saved || saved.ok !== true) throw new Error(saved && saved.error ? saved.error : "The server did not confirm the background conversation save.");
+        task.turnSaved = true;
+        task.answerKey = String(saved.knowledgeKey || "");
+        task.savedStore = String(saved.memoryStore || "");
+        await updatePassiveWorkTask(task);
+        if (memoryStatus && !isSending) {
+            memoryStatus.innerText = "Background: conversation saved to " + (task.savedStore || "Drive");
+            memoryStatus.className = "text-xs bg-green-900/30 text-green-300 px-3 py-2 rounded-full";
+        }
+    }
+
+    if ((task.route !== "drive-memory" || String(task.webContext || "").trim()) &&
+        (task.classify !== false || String(task.webContext || "").trim())) {
+        const learned = await apiRequest({
+            action: "passiveLearnKnowledge",
+            query: String(task.query || "").slice(0, 1000),
+            answer: String(task.reply || "").slice(0, 12000),
+            route: String(task.route || "general-knowledge"),
+            answerKey: String(task.answerKey || ""),
+            trainingMatches: Array.isArray(task.trainingMatches) ? task.trainingMatches.slice(0, 5) : [],
+            webQuery: String(task.webQuery || task.query || "").slice(0, 400),
+            webContext: String(task.webContext || "").slice(0, 14000),
+            searchSource: String(task.searchSource || "Public web search")
+        });
+        if (!learned || learned.ok !== true) throw new Error(learned && learned.error ? learned.error : "The background knowledge organization was not confirmed.");
+        if (memoryStatus && !isSending) {
+            const label = learned.classified ? "Background: knowledge organized" : "Background: fallback categories saved";
+            memoryStatus.innerText = label + (Number(learned.updated || 0) ? " · " + Number(learned.updated) + " records" : "");
+            memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
+        }
+    }
+}
+
+async function drainPassiveWorkQueue() {
+    if (passiveWorkDrainRunning) return;
+    if (isSending || attachmentUploading || (userInput && userInput.value.trim())) {
+        schedulePassiveWorkDrain(8000);
+        return;
+    }
+    passiveWorkDrainRunning = true;
+    let handled = 0;
+    try {
+        while (handled < 2 && !isSending && !attachmentUploading && !(userInput && userInput.value.trim())) {
+            const task = await getNextPassiveWorkTask();
+            if (!task) break;
+            try {
+                await processPassiveWorkTask(task);
+                await deletePassiveWorkTask(task.id);
+                handled++;
+            } catch (error) {
+                task.attempts = Number(task.attempts || 0) + 1;
+                task.lastError = String(error && error.message || error).slice(0, 800);
+                task.nextAttemptAt = Date.now() + Math.min(60 * 60 * 1000, Math.pow(2, task.attempts) * 30000);
+                await updatePassiveWorkTask(task);
+                console.warn("Background learning/save will retry later:", error);
+                if (memoryStatus && !isSending) {
+                    memoryStatus.innerText = "Background save queued · retry pending";
+                    memoryStatus.className = "text-xs bg-yellow-900/30 text-yellow-300 px-3 py-2 rounded-full";
+                }
+                // Keep retrying with bounded exponential backoff, even if this
+                // was the only queued task in the current session.
+                schedulePassiveWorkDrain(Math.max(3000, task.nextAttemptAt - Date.now()));
+                break;
+            }
+        }
+    } finally {
+        passiveWorkDrainRunning = false;
+        if (handled > 0 && !isSending && !attachmentUploading) schedulePassiveWorkDrain(6000);
+    }
+}
+
 
 function renderChatHistory() {
     if (!chatHistoryList) return;
@@ -5330,7 +5641,7 @@ async function checkModelCache(id) {
   send(id, "cacheStatus", { cached: cached, model: MODEL_ID, cacheKey: env.cacheKey });
 }
 
-async function loadModel(id) {
+async function loadModel(id, options = {}) {
   if (generator) {
     send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: true });
     return;
@@ -5340,14 +5651,19 @@ async function loadModel(id) {
   const progress_callback = function(progress) {
     send(id, "progress", { progress: progress });
   };
+  const forceWasm = options && options.forceWasm === true;
   let webgpuAvailable = false;
-  try {
-    if (self.navigator && self.navigator.gpu) {
-      const adapter = await self.navigator.gpu.requestAdapter();
-      webgpuAvailable = Boolean(adapter);
+  if (!forceWasm) {
+    try {
+      if (self.navigator && self.navigator.gpu) {
+        const adapter = await self.navigator.gpu.requestAdapter();
+        webgpuAvailable = Boolean(adapter);
+      }
+    } catch (error) {
+      webgpuAvailable = false;
     }
-  } catch (error) {
-    webgpuAvailable = false;
+  } else {
+    send(id, "progress", { message: "Automatic recovery is reloading Qwen with the CPU/WASM backend to avoid repeating a stalled WebGPU session." });
   }
   if (webgpuAvailable) {
     try {
@@ -5432,11 +5748,11 @@ self.onmessage = async function(event) {
       return;
     }
     if (data.type === "load") {
-      await loadModel(id);
+      await loadModel(id, { forceWasm: data.forceWasm === true });
       return;
     }
     if (data.type === "generate") {
-      if (!generator) await loadModel(id);
+      if (!generator) await loadModel(id, { forceWasm: data.forceWasm === true });
       INPUT_TOKEN_BUDGET = Math.max(1024, Math.min(12288, Number(data.inputTokenBudget || INPUT_TOKEN_BUDGET)));
       const requestedOutputBudget = Math.max(64, Math.min(MAX_OUTPUT_TOKEN_BUDGET, Number(data.outputTokenBudget || OUTPUT_TOKEN_BUDGET)));
       const prepared = trimMessages(data.messages || []);
@@ -5563,12 +5879,16 @@ function getLocalModelWorker() {
         }
     });
     localModelWorker.addEventListener("error", event => {
-        const message = event.message || "The local model worker stopped unexpectedly.";
+        const message = "The local model worker stopped unexpectedly" + (event.message ? ": " + event.message : ".");
         localModelRequests.forEach(pending => pending.reject(new Error(message)));
         localModelRequests.clear();
         localModelWorker = null;
         localModelIsReady = false;
         localModelLoadPromise = null;
+        if (localModelWorkerUrl) {
+            try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {}
+            localModelWorkerUrl = "";
+        }
     });
     return localModelWorker;
 }
@@ -5586,7 +5906,7 @@ function localWorkerCommand(type, payload, callbacks = {}) {
                 if (watchdog) clearTimeout(watchdog);
                 watchdog = setTimeout(() => {
                     const minutes = Math.round(timeoutMs / 60000);
-                    const reason = "The local model worker stopped reporting progress or generating text for " + minutes + " minutes during " + type + ". The worker was stopped to prevent an endless wait. Check browser memory, model storage and the console, then retry.";
+                    const reason = "The local model worker stopped reporting progress or generating text for " + minutes + " minutes during " + type + ". The worker was stopped to prevent an endless wait. AI Hub will attempt one automatic recovery; if that also fails, check browser memory, model storage and the console.";
                     pending.reject(new Error(reason));
                     const failedWorker = localModelWorker;
                     if (failedWorker) {
@@ -5766,16 +6086,16 @@ async function saveLoadedLocalModelOnDevice() {
     }
 }
 
-async function ensureLocalModelLoaded(onProgress = null) {
+async function ensureLocalModelLoaded(onProgress = null, options = {}) {
     if (localModelIsReady) return { device: localModelDevice, model: "onnx-community/Qwen2.5-0.5B-Instruct" };
     if (localModelLoadPromise) return localModelLoadPromise;
     loadLocalModelBtn.disabled = true;
-    loadLocalModelBtn.textContent = "Loading Local AI…";
+    loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI with CPU/WASM…" : "Loading Local AI…";
     localModelLoadPromise = (async () => {
         await prepareLocalModelStorage();
-        return localWorkerCommand("load", {}, {
+        return localWorkerCommand("load", { forceWasm: options.forceWasm === true }, {
         onProgress: detail => {
-            loadLocalModelBtn.textContent = "Loading…";
+            loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI…" : "Loading…";
             activeModelLabel.textContent = detail;
             if (onProgress) onProgress(detail);
         }
@@ -5838,6 +6158,11 @@ async function restoreCachedLocalModelOnStartup() {
     }
 }
 
+function isRetryableLocalWorkerFailure(error) {
+    const message = String(error && error.message || error || "");
+    return /stopped reporting progress or generating text|local model worker stopped unexpectedly|worker was restarted after another request timed out|worker.*terminated unexpectedly/i.test(message);
+}
+
 async function runLocalModel(promptMessages, callbacks = {}) {
     await ensureLocalModelLoaded(callbacks.onProgress || null);
     const lastUser = [...(promptMessages || [])].reverse().find(message => message && message.role === "user");
@@ -5857,19 +6182,49 @@ async function runLocalModel(promptMessages, callbacks = {}) {
 
     while (true) {
         let streamedBlock = "";
-        const result = await localWorkerCommand("generate", {
-            messages: currentMessages,
-            inputTokenBudget: Math.max(1024, Math.min(12288, inputTokenBudget)),
-            outputTokenBudget: currentBlock
-        }, {
-            onProgress: callbacks.onProgress,
-            onToken: piece => {
-                const chunk = String(piece || "");
-                streamedBlock += chunk;
-                if (callbacks.onToken) callbacks.onToken(chunk);
-            },
-            timeoutMs: callbacks.timeoutMs
-        });
+        let result = null;
+        let retryAttempt = 0;
+        const maxAutomaticRetries = 1;
+        while (!result) {
+            try {
+                result = await localWorkerCommand("generate", {
+                    messages: currentMessages,
+                    inputTokenBudget: Math.max(1024, Math.min(12288, inputTokenBudget)),
+                    outputTokenBudget: currentBlock
+                }, {
+                    onProgress: callbacks.onProgress,
+                    onToken: piece => {
+                        const chunk = String(piece || "");
+                        streamedBlock += chunk;
+                        if (callbacks.onToken) callbacks.onToken(chunk);
+                    },
+                    timeoutMs: callbacks.timeoutMs
+                });
+            } catch (error) {
+                if (!isRetryableLocalWorkerFailure(error) || retryAttempt >= maxAutomaticRetries) throw error;
+                retryAttempt++;
+                const reason = String(error && error.message || error);
+                const retryInfo = {
+                    attempt: retryAttempt,
+                    maxAttempts: maxAutomaticRetries,
+                    reason: reason,
+                    forceWasm: true,
+                    preservedOutput: combinedReply,
+                    detail: "The first generation attempt stopped responding. AI Hub discarded the incomplete current output block, kept any fully completed earlier blocks, restarted the worker, and is reloading Qwen with CPU/WASM before retrying the same request. The retry is automatic (" + retryAttempt + "/" + maxAutomaticRetries + ")."
+                };
+                if (callbacks.onRetry) callbacks.onRetry(retryInfo);
+                else if (callbacks.onProgress) callbacks.onProgress(retryInfo.detail);
+                streamedBlock = "";
+                await new Promise(resolve => setTimeout(resolve, 500));
+                try {
+                    await ensureLocalModelLoaded(detail => {
+                        if (callbacks.onProgress) callbacks.onProgress("Automatic retry · " + detail);
+                    }, { forceWasm: true });
+                } catch (reloadError) {
+                    throw new Error("Automatic retry could not reload My AI after the worker stopped responding. First attempt: " + reason + " Model reload: " + String(reloadError && reloadError.message || reloadError));
+                }
+            }
+        }
         lastResult = result;
         const blockReply = String(result.reply || streamedBlock || "");
         if (!blockReply.trim()) break;
@@ -6166,6 +6521,13 @@ async function classifyKnowledgeWithLocalAI(query, answer, route, trainingMatche
                 console.info("Knowledge classification:", detail);
                 if (progress) progress.update("Loading My AI to organize saved knowledge", detail);
             },
+            onRetry: info => {
+                if (progress) {
+                    progress.update("Automatic retry · restarting My AI knowledge organization", info.detail);
+                    if (typeof progress.resetStream === "function") progress.resetStream("The incomplete classification attempt was discarded; retrying with a fresh CPU/WASM worker.");
+                }
+                recordRuntimeEvent("local_model_auto_retry", { task: "knowledge-classification", attempt: info.attempt, reason: String(info.reason || "").slice(0, 500), forceWasm: true }, true);
+            },
             onToken: piece => {
                 classificationCharacters += String(piece || "").length;
                 if (progress) progress.detail("My AI is assigning subjects, subsubjects and search tags · " + classificationCharacters.toLocaleString() + " characters received.");
@@ -6317,7 +6679,19 @@ async function handleSendOnce() {
             if (chatInitializationPromise) chatInitializationPromise.then(() => storePendingInstantMessagesInActiveChat()).catch(error => console.warn("Could not finish instant-chat initialization:", error));
         }
         if (messages.length > 100) messages = messages.slice(-100);
-        recordRuntimeEvent("instant_social_reply", { queryLength: text.length, modelLoadSkipped: true, driveCallsSkipped: true, chatInitializationWaitSkipped: true }, false);
+        // Preserve instant greetings in Personal Memory without slowing the reply.
+        // The normal Drive write and Sheets log are handled by the passive queue.
+        enqueuePassiveWorkTask({
+            kind: "learn-turn",
+            id: makePassiveWorkId(),
+            model: LOCAL_MODEL_ID,
+            messages: [{ role: "user", content: text }],
+            query: text,
+            reply: reply,
+            route: "drive-memory",
+            classify: false
+        }).catch(error => console.warn("Could not queue instant-reply memory save:", error));
+        recordRuntimeEvent("instant_social_reply", { queryLength: text.length, modelLoadSkipped: true, driveCallsSkipped: true, chatInitializationWaitSkipped: true, personalMemoryQueued: true }, false);
         incrementUsage();
         playPingSound();
         activeModelLabel.innerText = "Fast local reply · Qwen not needed for this turn";
@@ -6328,6 +6702,7 @@ async function handleSendOnce() {
         isSending = false;
         sendBtn.disabled = false;
         sendBtn.innerText = "Send";
+        schedulePassiveWorkDrain(3500);
         return;
     }
 
@@ -6452,6 +6827,8 @@ async function handleSendOnce() {
     // personal/history reference or an ambiguous follow-up. This avoids scanning
     // every saved chat for ordinary questions.
     let localChatHistoryContext = "";
+    let passiveWorkTask = null;
+    let passiveWorkTaskId = "";
 
     try {
         const instantSocialReply = instantSocialCandidate ? getInstantSocialReply(text) : "";
@@ -6677,14 +7054,17 @@ async function handleSendOnce() {
             const hasDirectFastReply = Boolean(String(driveData.fastReply || "").trim());
             const hasCommonKnowledge = String(driveData.commonKnowledgeContext || "").trim().length >= 80;
             if (!hasDirectFastReply && !hasCommonKnowledge && fastModeShouldSearchWikipedia(text)) {
-                updateRequestProgress("⚡ Fast Reply: one quick Wikipedia lookup", "Searching one matching Wikipedia article only. No deep research or follow-up searches will run.");
+                updateRequestProgress("⚡ Fast Reply: quick public lookup", "Checking one short Wikipedia article plus DuckDuckGo Instant Answers. No deep research or follow-up searches will run.");
                 try {
                     const fastSearch = await apiRequest({ action: "fastWikipediaSearch", query: text });
                     if (!fastSearch || fastSearch.ok !== true) throw new Error(fastSearch && fastSearch.error ? fastSearch.error : "The quick Wikipedia lookup failed.");
                     smartWebContext = String(fastSearch.webContext || "");
                     smartWebKnowledgeKey = String(fastSearch.knowledgeKey || "");
-                    smartSearchSource = fastSearch.noResults ? "Wikipedia (no match)" : "Wikipedia · one quick result";
+                    smartSearchSource = fastSearch.noResults ? "Wikipedia (no match)" : "DuckDuckGo Instant Answer + Wikipedia · quick lookup";
                     smartWebSearchQuery = text;
+                    if (Array.isArray(fastSearch.searchWarnings) && fastSearch.searchWarnings.length) {
+                        smartSearchWarning = [smartSearchWarning, fastSearch.searchWarnings.join("\n")].filter(Boolean).join("\n");
+                    }
                     if (fastSearch.saveWarning) smartSearchWarning = (smartSearchWarning ? smartSearchWarning + "\n" : "") + String(fastSearch.saveWarning);
                     if (!fastSearch.noResults && smartWebContext.trim()) {
                         driveData.smartRoute = { route: "web-research", reason: "Fast Reply used one quick Wikipedia article; deeper search was not performed." };
@@ -6707,16 +7087,19 @@ async function handleSendOnce() {
             const searchQuery = (smartPlan && smartPlan.searchQuery ? smartPlan.searchQuery : text);
             smartWebSearchQuery = String(searchQuery || "");
             updateRequestProgress(
-                "🌐 Searching Wikipedia...",
-                "Looking for public information and source links relevant to your question."
+                "🌐 Searching public sources...",
+                "Checking Wikipedia articles plus DuckDuckGo Instant Answers for relevant source summaries and links."
             );
             try {
                 const searchData = await apiRequest({ action: "smartWebSearch", query: searchQuery });
                 if (!searchData || searchData.ok !== true) throw new Error(searchData && searchData.error ? searchData.error : "The search request failed.");
                 smartWebContext = String(searchData.webContext || "");
                 smartWebKnowledgeKey = String(searchData.knowledgeKey || "");
-                smartSearchSource = searchData.noResults ? "Wikipedia (no matches)" : (searchData.searchSource || "Wikipedia");
-                if (searchData.noResults) smartWebContext = "[Wikipedia Search Results] No matching articles were found for this query.";
+                smartSearchSource = searchData.noResults ? "No public-source matches" : (searchData.searchSource || "DuckDuckGo Instant Answers + Wikipedia");
+                if (Array.isArray(searchData.searchWarnings) && searchData.searchWarnings.length) {
+                    smartSearchWarning = [smartSearchWarning, searchData.searchWarnings.join("\n")].filter(Boolean).join("\n");
+                }
+                if (searchData.noResults) smartWebContext = "[Public Search Results] No matching instant answer or Wikipedia article was found for this query.";
                 if (smartWebKnowledgeKey && Array.isArray(driveData.trainingMatches) && !driveData.trainingMatches.some(item => String(item && item.key || "") === smartWebKnowledgeKey)) {
                     driveData.trainingMatches.unshift({ key: smartWebKnowledgeKey, title: "Web research: " + searchQuery, topic: searchQuery, summary: smartWebContext.slice(0, 900) });
                     driveData.trainingMatches = driveData.trainingMatches.slice(0, 5);
@@ -6835,6 +7218,24 @@ async function handleSendOnce() {
 
         } // end non-fast search route
 
+        // Persist retrieved public evidence locally before starting generation.
+        // This IndexedDB write is small; the actual Drive archive and category
+        // organization remain passive and never block the answer.
+        const hasArchivableWebContext = String(smartWebContext || "").trim().length >= 40 &&
+            !/no matching articles found|no matching pages|no results were found|no matching instant answer/i.test(smartWebContext);
+        if (hasArchivableWebContext && smartWebSearchQuery) {
+            const personalEvidenceRoute = driveRouteIsPersonal || Boolean(driveData.smartRoute && driveData.smartRoute.route === "drive-memory");
+            const archiveTask = {
+                kind: "archive-web",
+                route: personalEvidenceRoute ? "drive-memory" : "web-research",
+                query: text,
+                webQuery: smartWebSearchQuery,
+                webContext: smartWebContext,
+                searchSource: smartSearchSource || "DuckDuckGo Instant Answers + Wikipedia"
+            };
+            passiveWorkTaskId = await enqueuePassiveWorkTask(archiveTask);
+        }
+
         const writingLabel = fastMode
             ? "⚡ Fast Reply: preparing a short answer..."
             : ((personalMode === "coding" || isLikelyCodingRequest(text))
@@ -6898,6 +7299,12 @@ async function handleSendOnce() {
                     inputTokenBudget: processorInputBudget,
                     maxOutputTokenBudget: effectiveMaxOutputTokens,
                     onProgress: detail => updateRequestProgress("Loading My AI", detail),
+                    onRetry: info => {
+                        streamedReply = "";
+                        requestProgress.update("Automatic retry " + info.attempt + "/" + info.maxAttempts + " · restarting My AI", info.detail);
+                        if (typeof requestProgress.resetStream === "function") requestProgress.resetStream("Restarting with a fresh worker and CPU/WASM. Incomplete text from this block was discarded; completed earlier blocks are retained.", info.preservedOutput || "");
+                        recordRuntimeEvent("local_model_auto_retry", { attempt: info.attempt, maxAttempts: info.maxAttempts, reason: String(info.reason || "").slice(0, 500), forceWasm: true }, true);
+                    },
                     onBudgetExtension: info => updateRequestProgress("My AI reached its output allocation · requesting more tokens", "Generated approximately " + Number(info.usedTokens || 0).toLocaleString() + " tokens. The processor is granting another block of " + Number(info.nextBlockTokens || 0).toLocaleString() + "; device ceiling " + Number(info.maxTokens || 0).toLocaleString() + "."),
                     onToken: piece => {
                         streamedReply += piece;
@@ -6916,75 +7323,43 @@ async function handleSendOnce() {
             if (fastMode && /^FAST_REPLY_INSUFFICIENT:/i.test(replyText)) {
                 throw new Error("FAST_REPLY_INSUFFICIENT: " + replyText.replace(/^FAST_REPLY_INSUFFICIENT:\s*/i, "").trim());
             }
-            let saveReceipt = { memorySaved: false, logged: false, memoryWarning: "", loggingWarning: "" };
-            let knowledgeClassification = null;
-            let knowledgeOrganizationWarning = "";
             const routeForSave = fastMode
                 ? (smartWebContext ? "web-research" : "common-knowledge")
                 : (driveData.smartRoute && driveData.smartRoute.route || "general-knowledge");
-            if (!fastMode && routeForSave !== "drive-memory" && (routeForSave === "research-knowledge" || routeForSave === "web-research" || routeForSave === "general-knowledge" || (routeForSave === "common-knowledge" && !driveData.fastReply))) {
-                updateRequestProgress("Organizing learned knowledge", "My AI is assigning a subject, subsubject and search tags to reusable non-personal knowledge.");
-                const recordsForClassification = Array.isArray(driveData.trainingMatches) ? driveData.trainingMatches.slice(0, 5) : [];
-                if (smartWebKnowledgeKey && !recordsForClassification.some(item => String(item && item.key || "") === smartWebKnowledgeKey)) {
-                    recordsForClassification.unshift({ key: smartWebKnowledgeKey, title: "Web research: " + text, topic: text, summary: smartWebContext.slice(0, 900) });
-                }
-                knowledgeClassification = await classifyKnowledgeWithLocalAI(text, replyText, routeForSave, recordsForClassification.slice(0, 5), requestProgress, processorPlan);
-                if (knowledgeClassification && knowledgeClassification.answer) {
-                    const category = knowledgeClassification.answer;
-                    const placementLabel = category.placementAction === "new-subject" ? " Created a new logical subject tab." : (category.placementAction === "new-subsubject" ? " Created a new logical subtab." : " Reused the closest existing subject path.");
-                    updateRequestProgress("My AI classified the new knowledge", "Assigned subject: " + category.subject + (category.subsubject ? " · " + category.subsubject : "") + "." + placementLabel + (category.placementReason ? " " + category.placementReason : "") + " Also reviewed " + (knowledgeClassification.records || []).length + " previously learned record(s).");
-                } else {
-                    knowledgeOrganizationWarning = "My AI could not produce a complete category for this answer. The Apps Script fallback taxonomy will be kept, but this item was not confirmed as classified by My AI.";
-                }
-            }
-            try {
-                saveReceipt = await apiRequest({
-                    action: "saveLocalChatTurn",
-                    messages: messages,
-                    reply: replyText,
-                    model: LOCAL_MODEL_ID,
-                    knowledgeRoute: routeForSave,
-                    knowledgeClassification: knowledgeClassification,
-                    workflowPlan: processorPlan
-                });
-                if (knowledgeClassification && knowledgeClassification.records && knowledgeClassification.records.length) {
-                    try {
-                        updateRequestProgress("Saving My AI's subject updates", "Writing the new subject and subsubject labels back into the Knowledge Library and Fast Knowledge records.");
-                        const categoryReceipt = await apiRequest({
-                            action: "updateKnowledgeCategories",
-                            classifications: knowledgeClassification.records
-                        });
-                        if (!categoryReceipt || categoryReceipt.ok !== true) throw new Error(categoryReceipt && categoryReceipt.error ? categoryReceipt.error : "Drive did not confirm the category update.");
-                        const expectedUpdates = knowledgeClassification.records.length;
-                        if (Number(categoryReceipt.updated || 0) < expectedUpdates) {
-                            knowledgeOrganizationWarning = (knowledgeOrganizationWarning ? knowledgeOrganizationWarning + " " : "") + "My AI classified " + expectedUpdates + " retrieved record(s), but Drive confirmed only " + Number(categoryReceipt.updated || 0) + " update(s). Some older records may no longer exist in the active files.";
-                        } else {
-                            updateRequestProgress("Saved My AI's subject updates", "Drive confirmed " + Number(categoryReceipt.updated || 0) + " learned-record classification update(s).");
-                        }
-                    } catch (classificationSaveError) {
-                        knowledgeOrganizationWarning = (knowledgeOrganizationWarning ? knowledgeOrganizationWarning + " " : "") + "My AI produced categories, but could not save some previously learned record updates: " + String(classificationSaveError && classificationSaveError.message || classificationSaveError);
-                        console.warn("Retrieved training categories could not be updated:", classificationSaveError);
-                    }
-                }
-            } catch (saveError) {
-                saveReceipt = { memorySaved: false, logged: false, memoryWarning: "The answer was generated locally, but Drive memory save failed: " + saveError.message, loggingWarning: "" };
-                if (knowledgeClassification && knowledgeClassification.answer) knowledgeOrganizationWarning = (knowledgeOrganizationWarning ? knowledgeOrganizationWarning + " " : "") + "My AI chose the category, but the answer could not be saved to Drive.";
-            }
+            const shouldClassifyInBackground = !fastMode && routeForSave !== "drive-memory" &&
+                (routeForSave === "research-knowledge" || routeForSave === "web-research" || routeForSave === "general-knowledge" ||
+                 (routeForSave === "common-knowledge" && !driveData.fastReply));
+            passiveWorkTask = {
+                id: passiveWorkTaskId || makePassiveWorkId(),
+                kind: "learn-turn",
+                model: LOCAL_MODEL_ID,
+                messages: [{ role: "user", content: text || "Please analyze the attached file(s)." }],
+                query: text || "Please analyze the attached file(s).",
+                reply: replyText,
+                route: routeForSave,
+                workflowPlan: processorPlan || null,
+                trainingMatches: Array.isArray(driveData.trainingMatches) ? driveData.trainingMatches.slice(0, 5) : [],
+                webQuery: smartWebSearchQuery || text,
+                webContext: smartWebContext,
+                searchSource: smartSearchSource || "Public web search",
+                classify: shouldClassifyInBackground
+            };
             data = {
                 ok: true,
                 choices: [{ message: { role: "assistant", content: replyText } }],
                 model: LOCAL_MODEL_ID,
                 activeModel: LOCAL_MODEL_ID,
-                memorySaved: saveReceipt.memorySaved === true,
-                knowledgeSaved: saveReceipt.knowledgeSaved === true,
-                knowledgeKey: String(saveReceipt.knowledgeKey || ""),
-                memoryStore: String(saveReceipt.memoryStore || ""),
-                memoryWarning: String(saveReceipt.memoryWarning || ""),
-                knowledgeOrganizationWarning: knowledgeOrganizationWarning,
+                memorySaved: false,
+                knowledgeSaved: false,
+                knowledgeKey: "",
+                memoryStore: routeForSave === "drive-memory" ? "Personal Memory" : (routeForSave === "common-knowledge" ? "Fast Knowledge" : "Knowledge Library"),
+                memoryWarning: "",
+                loggingWarning: "",
+                logged: false,
+                savePending: true,
+                passiveLearningPending: Boolean(shouldClassifyInBackground || smartWebContext),
                 trainingKnowledgeWarning: String(driveData.trainingWarning || ""),
                 commonKnowledgeWarning: String(driveData.commonKnowledgeWarning || ""),
-                loggingWarning: String(saveReceipt.loggingWarning || ""),
-                logged: saveReceipt.logged === true,
                 attachmentInfo: attachmentInfo,
                 failedAttempts: [],
                 skippedUnavailable: [],
@@ -7000,7 +7375,7 @@ async function handleSendOnce() {
                 smartRoute: driveData.smartRoute || null,
                 allModelsFailed: false
             };
-            recordRuntimeEvent("local_response", { device: localResult.device, inputTokens: localResult.inputTokens, smartRoute: data.smartRoute && data.smartRoute.route }, true);
+            recordRuntimeEvent("local_response", { device: localResult.device, inputTokens: localResult.inputTokens, smartRoute: data.smartRoute && data.smartRoute.route, passiveSaveQueued: true }, true);
         } else {
             updateRequestProgress("Sending to selected backup model", getModelLabel(selectedModel) + " is processing this request. Chat text and retrieved context are sent to that provider; original media files remain in this browser.");
             data = await apiRequest({
@@ -7016,46 +7391,34 @@ async function handleSendOnce() {
             data.smartRoute = driveData.smartRoute || null;
             const hostedReplyForLearning = extractReply(data);
             const hostedRouteForLearning = data.smartRoute && data.smartRoute.route || "general-knowledge";
-            if (hostedRouteForLearning !== "drive-memory") {
-                updateRequestProgress("My AI is organizing the selected model's answer", "The selected backup model produced the answer. My AI is now assigning subjects, subsubjects and search tags to the reusable answer and any web research.");
-                try {
-                    const hostedRecords = Array.isArray(driveData.trainingMatches) ? driveData.trainingMatches.slice(0, 5) : [];
-                    if (smartWebKnowledgeKey && !hostedRecords.some(item => String(item && item.key || "") === smartWebKnowledgeKey)) {
-                        hostedRecords.unshift({ key: smartWebKnowledgeKey, title: "Web research: " + text, topic: text, summary: smartWebContext.slice(0, 900) });
-                    }
-                    const hostedClassification = await classifyKnowledgeWithLocalAI(text, hostedReplyForLearning, hostedRouteForLearning, hostedRecords.slice(0, 5), requestProgress, processorPlan);
-                    const categoryUpdates = hostedClassification && Array.isArray(hostedClassification.records) ? hostedClassification.records.slice() : [];
-                    if (data.knowledgeKey && hostedClassification && hostedClassification.answer) {
-                        categoryUpdates.unshift({ key: String(data.knowledgeKey), classification: hostedClassification.answer });
-                    }
-                    if (hostedClassification && hostedClassification.answer) {
-                        const category = hostedClassification.answer;
-                        const placementLabel = category.placementAction === "new-subject" ? " Created a new logical subject tab." : (category.placementAction === "new-subsubject" ? " Created a new logical subtab." : " Reused the closest existing subject path.");
-                        updateRequestProgress("My AI classified the backup answer", "Assigned subject: " + category.subject + (category.subsubject ? " · " + category.subsubject : "") + "." + placementLabel + (category.placementReason ? " " + category.placementReason : "") + " Also reviewed " + (hostedClassification.records || []).length + " previously learned record(s).");
-                    } else {
-                        data.knowledgeOrganizationWarning = "My AI could not produce a complete category for the backup model's answer; Apps Script's fallback taxonomy remains in place.";
-                    }
-                    if (categoryUpdates.length) {
-                        updateRequestProgress("Saving My AI's subject updates", "Writing the categories back into the saved answer and previously learned knowledge.");
-                        const updateReceipt = await apiRequest({ action: "updateKnowledgeCategories", classifications: categoryUpdates });
-                        if (!updateReceipt || updateReceipt.ok !== true) throw new Error(updateReceipt && updateReceipt.error ? updateReceipt.error : "The server did not confirm knowledge classification updates.");
-                        data.knowledgeClassificationsUpdated = Number(updateReceipt.updated || 0);
-                        if (data.knowledgeClassificationsUpdated < categoryUpdates.length) {
-                            data.knowledgeOrganizationWarning = (data.knowledgeOrganizationWarning ? data.knowledgeOrganizationWarning + " " : "") + "My AI classified " + categoryUpdates.length + " record(s), but Drive confirmed " + data.knowledgeClassificationsUpdated + " update(s).";
-                        } else {
-                            updateRequestProgress("Saved My AI's subject updates", "Drive confirmed " + data.knowledgeClassificationsUpdated + " knowledge classification update(s).");
-                        }
-                    }
-                } catch (organizeError) {
-                    data.knowledgeOrganizationWarning = "The answer was received, but My AI could not finish categorizing the backup model's answer: " + String(organizeError && organizeError.message || organizeError);
-                    console.warn("My AI could not categorize hosted answer:", organizeError);
-                }
-            }
-            recordRuntimeEvent("hosted_response", { model: selectedModel, smartRoute: data.smartRoute && data.smartRoute.route, knowledgeClassificationsUpdated: Number(data.knowledgeClassificationsUpdated || 0) }, true);
+            passiveWorkTask = {
+                id: passiveWorkTaskId || makePassiveWorkId(),
+                kind: "learn-turn",
+                model: selectedModel,
+                messages: [{ role: "user", content: text || "Please analyze the attached file(s)." }],
+                query: text || "Please analyze the attached file(s).",
+                reply: hostedReplyForLearning,
+                route: hostedRouteForLearning,
+                workflowPlan: processorPlan || null,
+                trainingMatches: Array.isArray(driveData.trainingMatches) ? driveData.trainingMatches.slice(0, 5) : [],
+                webQuery: smartWebSearchQuery || text,
+                webContext: smartWebContext,
+                searchSource: smartSearchSource || "Public web search",
+                classify: hostedRouteForLearning !== "drive-memory"
+            };
+            data.memorySaved = false;
+            data.knowledgeSaved = false;
+            data.knowledgeKey = "";
+            data.logged = false;
+            data.memoryWarning = "";
+            data.loggingWarning = "";
+            data.savePending = true;
+            data.passiveLearningPending = hostedRouteForLearning !== "drive-memory" || Boolean(smartWebContext);
+            recordRuntimeEvent("hosted_response", { model: selectedModel, smartRoute: data.smartRoute && data.smartRoute.route, passiveSaveQueued: true }, true);
         }
 
         if (processorPlanWarning) smartSearchWarning = [smartSearchWarning, processorPlanWarning].filter(Boolean).join("\n");
-        if (requestProgress) requestProgress.update("Checking AI response and save receipts", "The selected model returned a response. Checking Drive memory and spreadsheet save receipts.");
+        if (requestProgress) requestProgress.update("Preparing the answer for display", "The selected model returned a response. Drive/Sheets saving and knowledge organization are queued for passive background processing.");
         if (data.modelStates) applyModelStates(data.modelStates);
         if (data.training) updateTrainingDisplay(data.training);
 
@@ -7088,11 +7451,13 @@ async function handleSendOnce() {
         clearPendingRequestDraft();
         const compactReply = createCompactFileReply(reply);
         if (requestProgress) {
-            const savedLabel = data.memorySaved
-                ? "Drive conversation memory saved."
-                : (data.knowledgeSaved
-                    ? "Learned knowledge saved to " + String(data.memoryStore || "the Knowledge Library") + "."
-                    : (data.memoryWarning || "Drive save was not confirmed."));
+            const savedLabel = data.savePending
+                ? "Conversation display is complete. Drive/Sheets archival and knowledge organization are queued for background processing."
+                : (data.memorySaved
+                    ? "Drive conversation memory saved."
+                    : (data.knowledgeSaved
+                        ? "Learned knowledge saved to " + String(data.memoryStore || "the Knowledge Library") + "."
+                        : (data.memoryWarning || "Drive save was not confirmed.")));
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
             const outputBudgetLabel = data.localDevice && Number(data.initialOutputTokenBudget || 0) > 0
                 ? " Output used approximately " + Number(data.outputTokensUsed || 0).toLocaleString() + " token(s), from an initial allocation of " + Number(data.initialOutputTokenBudget || 0).toLocaleString() + " with a device ceiling of " + Number(data.maxOutputTokenBudget || 0).toLocaleString() + "; " + Number(data.outputContinuationCount || 0) + " additional block(s) requested." + (data.outputLimitReached ? " The device-safe output ceiling was reached; the answer may need a follow-up continuation." : "")
@@ -7142,7 +7507,20 @@ async function handleSendOnce() {
             metadata: assistantMessageRecord.metadata,
             generatedFiles: compactReply.generatedFiles
         });
-        recordRuntimeEvent("message_completed", { model: selectedModel, responseCharacters: reply.length, memorySaved: data.memorySaved === true, spreadsheetLogged: data.logged === true, smartRoute: data.smartRoute && data.smartRoute.route || "unknown" }, true);
+        if (passiveWorkTask) {
+            try {
+                if (passiveWorkTaskId) await updatePassiveWorkTask(passiveWorkTask);
+                else await enqueuePassiveWorkTask(passiveWorkTask);
+                if (memoryStatus) {
+                    memoryStatus.innerText = "Background save queued";
+                    memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
+                }
+            } catch (queueError) {
+                console.warn("Could not persist passive task; chat remains saved locally:", queueError);
+                if (memoryStatus) memoryStatus.innerText = "Local chat saved · background archive unavailable";
+            }
+        }
+        recordRuntimeEvent("message_completed", { model: selectedModel, responseCharacters: reply.length, memorySaved: data.memorySaved === true, spreadsheetLogged: data.logged === true, passiveSaveQueued: Boolean(passiveWorkTask), smartRoute: data.smartRoute && data.smartRoute.route || "unknown" }, true);
         requestLocalChatTitle(activeChatId, selectedModel);
         incrementUsage();
         playPingSound();
@@ -7172,7 +7550,10 @@ async function handleSendOnce() {
             else setStatus("Backup model active: " + getModelLabel(data.activeModel || selectedModel), "text-green-400");
         }
 
-        if (data.memorySaved || data.knowledgeSaved) {
+        if (data.savePending) {
+            memoryStatus.innerText = "Background save queued";
+            memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
+        } else if (data.memorySaved || data.knowledgeSaved) {
             memoryStatus.innerText = "Drive: " + String(data.memoryStore || (data.memorySaved ? "Personal Memory" : "Knowledge Library")) + " saved";
             memoryStatus.className = "text-xs bg-green-900/30 text-green-300 px-3 py-2 rounded-full";
         } else if (data.memoryWarning) {
@@ -7231,6 +7612,7 @@ async function handleSendOnce() {
         sendBtn.disabled = false;
         sendBtn.innerText = "Send";
         userInput.focus();
+        schedulePassiveWorkDrain(5000);
     }
 }
 
@@ -7565,7 +7947,7 @@ updateAlertButtons();
 updateSearchAvailability();
 updatePersonalModeAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
-initializeLocalChats();
+initializeLocalChats().then(() => schedulePassiveWorkDrain(9000)).catch(error => console.warn("Passive queue startup was delayed:", error));
 restorePendingRequestDraft();
 refreshServerStatus().finally(scheduleStatusPolling);
 
