@@ -289,6 +289,9 @@
             <optgroup label="My AI — Runs on this computer">
                 <option value="browser-local-qwen-0.5b" selected>My AI · Qwen 2.5 0.5B · Local 4-bit</option>
             </optgroup>
+            <optgroup label="Cloudflare Workers AI — Testing">
+                <option value="cloudflare/workers-ai">Cloudflare · Llama 3.3 70B (Test)</option>
+            </optgroup>
             <optgroup label="Google Gemini — Hosted backup">
                 <option value="gemini/gemini-3.8-flash">Gemini 3.8 Flash</option>
                 <option value="gemini/gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
@@ -729,11 +732,11 @@ function isPersonalAI(model) {
 }
 
 function isExternalTrainingModel(model) {
-    return /^(gemini\/|gemini-|groq\/|or\/|openrouter\/)/.test(model);
+    return /^(gemini\/|gemini-|groq\/|or\/|openrouter\/|cloudflare\/)/.test(model);
 }
 
 function isExternalChatModel(model) {
-    return isExternalTrainingModel(model) && model !== "cloudflare-backup";
+    return isExternalTrainingModel(model);
 }
 
 function isMyAISelected() {
@@ -7994,7 +7997,7 @@ async function handleSendOnce() {
             };
             recordRuntimeEvent("local_response", { device: localResult.device, inputTokens: localResult.inputTokens, smartRoute: data.smartRoute && data.smartRoute.route, passiveSaveQueued: true }, true);
         } else {
-            updateRequestProgress("Sending to selected backup model", getModelLabel(selectedModel) + " is processing this request. Chat text and retrieved context are sent to that provider; original media files remain in this browser.");
+            updateRequestProgress("Sending to selected backup model", getModelLabel(selectedModel) + " is processing this request. Chat text and retrieved context are sent to that provider; original media files remain in this browser. Large prompts are split into bounded context-analysis prompts when they exceed the provider model's context window.");
             data = await apiRequest({
                 action: "hostedChat",
                 model: selectedModel,
@@ -8082,6 +8085,11 @@ async function handleSendOnce() {
             const outputBudgetLabel = data.localDevice && Number(data.initialOutputTokenBudget || 0) > 0
                 ? " Output used approximately " + Number(data.outputTokensUsed || 0).toLocaleString() + " token(s), starting with an initial allocation of " + Number(data.initialOutputTokenBudget || 0).toLocaleString() + "; " + Number(data.outputContinuationCount || 0) + " additional block(s) were negotiated. There is no fixed total answer-token cap; the model continues until it finishes, is stopped, or reaches a real runtime/context constraint."
                 : "";
+            const cloudflareSplitLabel = selectedModel === "cloudflare/workers-ai"
+                ? (Number(data.cloudflarePromptSplitCount || 0) > 0
+                    ? " Cloudflare processed the oversized context in " + Number(data.cloudflarePromptSplitCount).toLocaleString() + " separate context prompt(s), then generated the final answer."
+                    : " Cloudflare accepted the prompt in one request without splitting.")
+                : "";
             const handoffCoverage = (data.attachmentInfo || []).map(info => {
                 const parts = [];
                 if (Number.isFinite(info.imagePixelsAvailable)) parts.push("pixels " + Number(info.imagePixelsIncluded || 0) + "/" + info.imagePixelsAvailable + " sent to model");
@@ -8097,7 +8105,7 @@ async function handleSendOnce() {
                 if (Number.isFinite(info.videoFrameRecordsAvailable)) parts.push("video frame records " + Number(info.videoFrameRecordsIncluded || 0) + "/" + info.videoFrameRecordsAvailable + " handed off");
                 return parts.length ? info.name + ": " + parts.join(", ") : "";
             }).filter(Boolean).join("; ");
-            requestProgress.complete("Answer received and displayed", reportLabel + outputBudgetLabel + (handoffCoverage ? " Handoff coverage: " + handoffCoverage + "." : "") + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
+            requestProgress.complete("Answer received and displayed", reportLabel + cloudflareSplitLabel + outputBudgetLabel + (handoffCoverage ? " Handoff coverage: " + handoffCoverage + "." : "") + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
         } else {
             loadingMessage.remove();
         }
