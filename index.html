@@ -5523,43 +5523,105 @@ function getFailedNames(data) {
 // 10. SERVER STATUS REFRESH
 // ====================================================
 
-async function apiRequest(payload) {
+async function apiRequest(payload, options = {}) {
     const action = String(payload && payload.action || "unknown");
     const timeoutMs = action === "status" ? 30000
         : (action === "hostedChat" ? 4 * 60 * 1000
             : (action === "localModelContext" ? 3 * 60 * 1000
                 : (action === "processorPlan" || action === "processorEvidenceReview" ? 90000
                     : (action === "smartWebSearch" || action === "smartPrepare" ? 2 * 60 * 1000 : 2 * 60 * 1000))));
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    let timeoutId = null;
-    try {
-        const requestOptions = {
-            method: "POST",
-            headers: { "Content-Type": "text/plain;charset=utf-8" },
-            body: JSON.stringify(payload)
-        };
-        if (controller) {
-            requestOptions.signal = controller.signal;
-            timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-        }
-        const response = await fetch(APPS_SCRIPT_URL, requestOptions);
-        const rawText = await response.text();
-        let data;
+    const retryableActions = new Set([
+        "processorPlan", "processorEvidenceReview", "smartWebSearch", "smartPrepare",
+        "fastReplyContext", "fastWikipediaSearch", "localModelContext", "hostedChat",
+        "extractAttachmentText"
+    ]);
+    const maxAttempts = options.retry === false || !retryableActions.has(action) ? 1 : 2;
+    const backgroundActions = new Set(["status", "logClientEvents"]);
+    const externalSignal = options.signal || (!backgroundActions.has(action) && isSending && activeRequestAbortController
+        ? activeRequestAbortController.signal : null);
+    let acceptedNotified = false;
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        let timeoutId = null;
+        let timedOut = false;
+        let abortListener = null;
         try {
-            data = JSON.parse(rawText);
+            if (externalSignal && externalSignal.aborted) {
+                const stopped = new Error("The current request was cancelled.");
+                stopped.name = "AbortError";
+                throw stopped;
+            }
+            const requestOptions = {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify(payload)
+            };
+            if (controller) {
+                requestOptions.signal = controller.signal;
+                timeoutId = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+                if (externalSignal) {
+                    abortListener = () => controller.abort();
+                    externalSignal.addEventListener("abort", abortListener, { once: true });
+                }
+            }
+            // Calling fetch hands the prepared prompt to the browser's network stack.
+            const fetchPromise = fetch(APPS_SCRIPT_URL, requestOptions);
+            if (!acceptedNotified && typeof options.onAccepted === "function") {
+                acceptedNotified = true;
+                options.onAccepted({ action: action, attempt: attempt });
+            }
+            const response = await fetchPromise;
+            const rawText = await response.text();
+            let data;
+            try {
+                data = JSON.parse(rawText);
+            } catch (error) {
+                throw new Error("Apps Script returned invalid JSON for action '" + action + "'.");
+            }
+            if (!response.ok) {
+                const httpError = new Error(data.error || "HTTP " + response.status + " during " + action + ".");
+                httpError.httpStatus = response.status;
+                throw httpError;
+            }
+            if (data && data.ok === false && /temporar|try again|service unavailable|internal error|timed out|backend error|failed to fetch|network error|connection reset/i.test(String(data.error || data.message || ""))) {
+                throw new Error(String(data.error || data.message));
+            }
+            return data;
         } catch (error) {
-            throw new Error("Apps Script returned invalid JSON for action '" + action + "'.");
+            if (externalSignal && externalSignal.aborted) {
+                const stopped = new Error("The current request was cancelled.");
+                stopped.name = "AbortError";
+                throw stopped;
+            }
+            let normalizedError = error;
+            if (timedOut || (error && error.name === "AbortError")) {
+                normalizedError = new Error("Apps Script action '" + action + "' timed out after " + Math.round(timeoutMs / 1000) + " seconds. The server may be busy or unreachable.");
+            }
+            lastError = normalizedError;
+            const isServerError = Number(normalizedError && normalizedError.httpStatus || 0) >= 500 || Number(normalizedError && normalizedError.httpStatus || 0) === 429;
+            const isNetworkError = /failed to fetch|networkerror|network request failed|load failed|timed out|invalid json|temporar|service unavailable|internal error/i.test(String(normalizedError && normalizedError.message || normalizedError));
+            const shouldRetry = attempt < maxAttempts && (isServerError || isNetworkError);
+            if (!shouldRetry) {
+                if (timedOut) throw new Error(normalizedError.message + " Automatic retry was attempted " + (attempt > 1 ? "and also failed." : "once where supported.") );
+                throw normalizedError;
+            }
+            const retryInfo = { attempt: attempt, maxAttempts: maxAttempts, reason: String(normalizedError.message || normalizedError) };
+            if (typeof options.onRetry === "function") options.onRetry(retryInfo);
+            else if (isSending && !activeRequestStopRequested) {
+                setStatus("Retrying " + action + " · " + attempt + "/" + maxAttempts, "text-yellow-300");
+                if (sendBtn && activeRequestAccepted) sendBtn.title = "The request is being retried. Click Stop to cancel.";
+            }
+            await new Promise(resolve => setTimeout(resolve, 650 * attempt));
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+            if (externalSignal && abortListener) {
+                try { externalSignal.removeEventListener("abort", abortListener); } catch (_) {}
+            }
         }
-        if (!response.ok) throw new Error(data.error || "HTTP " + response.status + " during " + action + ".");
-        return data;
-    } catch (error) {
-        if (error && error.name === "AbortError") {
-            throw new Error("Apps Script action '" + action + "' timed out after " + Math.round(timeoutMs / 1000) + " seconds. The server may be busy or unreachable; the AI Hub stopped waiting and recorded the failed stage.");
-        }
-        throw error;
-    } finally {
-        if (timeoutId) clearTimeout(timeoutId);
     }
+    throw lastError || new Error("The request failed after its automatic retry.");
 }
 
 async function refreshServerStatus() {
@@ -5900,6 +5962,7 @@ function localWorkerCommand(type, payload, callbacks = {}) {
     return new Promise((resolve, reject) => {
         let watchdog = null;
         const pending = {
+            type: type,
             onProgress: callbacks.onProgress,
             onToken: callbacks.onToken,
             touch: () => {
@@ -5937,6 +6000,7 @@ function localWorkerCommand(type, payload, callbacks = {}) {
         pending.touch();
         try {
             worker.postMessage(Object.assign({ id: id, type: type }, payload || {}));
+            if (typeof callbacks.onAccepted === "function") callbacks.onAccepted({ type: type, id: id });
         } catch (error) {
             pending.reject(new Error("Could not send the " + type + " request to the local model worker: " + String(error && error.message || error)));
         }
@@ -5947,6 +6011,26 @@ let localModelStoragePreparationPromise = null;
 let localModelStorageWarningShown = false;
 let localModelStorageReport = null;
 const LOCAL_MODEL_CACHE_NAME = "transformers-cache"; // Transformers.js v4 default; preserves the existing cache.
+const LOCAL_MODEL_SAVED_KEY = "ai_hub_qwen_saved_once_v1";
+
+function getLocalModelSavedMarker() {
+    try {
+        const marker = JSON.parse(localStorage.getItem(LOCAL_MODEL_SAVED_KEY) || "null");
+        return marker && marker.model === "onnx-community/Qwen2.5-0.5B-Instruct" ? marker : null;
+    } catch (_) { return null; }
+}
+
+function setLocalModelSavedMarker(cacheReport, storageReport) {
+    const marker = {
+        model: "onnx-community/Qwen2.5-0.5B-Instruct",
+        cacheKey: String(cacheReport && cacheReport.cacheKey || LOCAL_MODEL_CACHE_NAME),
+        savedAt: new Date().toISOString(),
+        persistentStorageGranted: Boolean(storageReport && storageReport.persisted),
+        cacheVerified: Boolean(cacheReport && (cacheReport.pipelineCached || Number(cacheReport.modelEntries || 0) > 0))
+    };
+    try { localStorage.setItem(LOCAL_MODEL_SAVED_KEY, JSON.stringify(marker)); return true; }
+    catch (error) { console.warn("Could not save the local model restoration marker:", error); return false; }
+}
 
 async function requestPersistentModelStorage() {
     const report = { supported: Boolean(navigator.storage), persisted: false, requestAttempted: false, usage: null, quota: null };
@@ -6070,13 +6154,17 @@ async function saveLoadedLocalModelOnDevice() {
         localModelStorageReport = await requestPersistentModelStorage();
         const cacheReport = await verifyLocalModelCache();
         updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-        loadLocalModelBtn.textContent = "Save My AI on Device";
-        if (cacheReport.pipelineCached && localModelStorageReport.persisted) {
-            showFailoverNotification("My AI's Qwen model files were found in this browser's cache, and persistent storage is enabled. They should remain available across reloads unless site data is manually cleared.", "success");
-        } else if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
-            showFailoverNotification("Qwen is cached in this browser, but persistent storage was not granted. The browser may remove the cached files later.", "warning");
+        loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
+        if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
+            setLocalModelSavedMarker(cacheReport, localModelStorageReport);
+            if (localModelStorageReport.persisted) {
+                showFailoverNotification("My AI has been saved on this browser. AI Hub will automatically restore Qwen after refresh. The browser's persistent-storage protection is enabled.", "success");
+            } else {
+                showFailoverNotification("My AI's model files are cached and automatic restoration is enabled. Browser persistent-storage protection was not granted, so the browser may still evict the cache; if that happens AI Hub will attempt to download it again.", "warning");
+            }
         } else {
-            showFailoverNotification("My AI is loaded in this tab, but Transformers.js could not confirm that the complete Qwen pipeline is cached. " + (cacheReport.registryError || cacheReport.error || "Check site storage and retry the save check."), "warning");
+            showFailoverNotification("My AI is running, but the model cache could not be verified, so the saved-once flag was not set. " + (cacheReport.registryError || cacheReport.error || "Check browser storage and try Save My AI again."), "warning");
+            loadLocalModelBtn.textContent = "Retry Save My AI";
         }
     } catch (error) {
         loadLocalModelBtn.textContent = "Retry Load / Save My AI";
@@ -6093,18 +6181,45 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
     loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI with CPU/WASM…" : "Loading Local AI…";
     localModelLoadPromise = (async () => {
         await prepareLocalModelStorage();
-        return localWorkerCommand("load", { forceWasm: options.forceWasm === true }, {
-        onProgress: detail => {
-            loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI…" : "Loading…";
-            activeModelLabel.textContent = detail;
-            if (onProgress) onProgress(detail);
+        const loadCallbacks = {
+            onProgress: detail => {
+                loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI…" : "Loading…";
+                activeModelLabel.textContent = detail;
+                if (onProgress) onProgress(detail);
+            }
+        };
+        try {
+            return await localWorkerCommand("load", { forceWasm: options.forceWasm === true }, loadCallbacks);
+        } catch (firstError) {
+            const message = String(firstError && firstError.message || firstError || "");
+            const retryableLoadError = /failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|timed out|worker stopped unexpectedly|stopped reporting progress or generating text|worker was restarted after another request timed out/i.test(message);
+            if (options.forceWasm === true || activeRequestStopRequested || !retryableLoadError) throw firstError;
+            const retryNote = "Qwen loading encountered a temporary error. Rebuilding the worker and retrying once with CPU/WASM. " + message;
+            if (onProgress) onProgress(retryNote);
+            loadLocalModelBtn.textContent = "Retrying My AI load…";
+            const failedWorker = localModelWorker;
+            localModelWorker = null;
+            localModelIsReady = false;
+            localModelDevice = "";
+            if (failedWorker) { try { failedWorker.terminate(); } catch (_) {} }
+            if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
+            const retryError = new Error("The local model worker was restarted for its one automatic load retry.");
+            Array.from(localModelRequests.values()).forEach(pending => pending.reject(retryError));
+            localModelRequests.clear();
+            await new Promise(resolve => setTimeout(resolve, 700));
+            return await localWorkerCommand("load", { forceWasm: true }, loadCallbacks);
         }
-        });
     })().then(result => {
         activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + result.device.toUpperCase();
         loadLocalModelBtn.textContent = "Save My AI on Device";
         setStatus("Local model ready", "text-green-400");
-        verifyLocalModelCache().then(cacheReport => updateLocalModelStorageLabel(localModelStorageReport, cacheReport)).catch(() => {});
+        verifyLocalModelCache().then(cacheReport => {
+            updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
+            if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
+                setLocalModelSavedMarker(cacheReport, localModelStorageReport);
+                if (loadLocalModelBtn) loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
+            }
+        }).catch(() => {});
         recordRuntimeEvent("local_model_loaded", { model: result.model || LOCAL_MODEL_LABEL, device: result.device, cached: Boolean(result.cached), contextTokens: getEffectiveLocalContextBudget().inputTokens }, true);
         return result;
     }).catch(error => {
@@ -6128,31 +6243,63 @@ let cachedModelRestoreStarted = false;
 async function restoreCachedLocalModelOnStartup() {
     if (cachedModelRestoreStarted || localModelIsReady) return;
     cachedModelRestoreStarted = true;
+    const savedMarker = getLocalModelSavedMarker();
     try {
+        // Ask for persistent storage before touching cached weights. A saved-once
+        // marker means we should try the same Transformers.js cache on every refresh,
+        // even if a cache-inspection API temporarily reports a false negative.
         localModelStorageReport = await requestPersistentModelStorage();
-        const cacheReport = await verifyLocalModelCache();
-        updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-        if (!cacheReport.pipelineCached) {
-            activeModelLabel.textContent = "My AI files not cached yet · select Load My AI";
-            return;
+        let cacheReport = null;
+        if (!savedMarker) {
+            cacheReport = await verifyLocalModelCache();
+            updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
+            if (!cacheReport.pipelineCached && !(cacheReport.modelEntries > 0)) {
+                activeModelLabel.textContent = "My AI files not saved yet · select Load / Save My AI once";
+                return;
+            }
+            setLocalModelSavedMarker(cacheReport, localModelStorageReport);
+        } else {
+            updateLocalModelStorageLabel(localModelStorageReport, { pipelineCached: true, cacheKey: savedMarker.cacheKey || LOCAL_MODEL_CACHE_NAME, supported: true });
         }
-        activeModelLabel.textContent = "Restoring Qwen from this browser's cache…";
+
+        activeModelLabel.textContent = savedMarker ? "Restoring your saved Qwen model…" : "Restoring Qwen from this browser's cache…";
         loadLocalModelBtn.textContent = "Restoring My AI…";
         setStatus("Restoring My AI from local cache", "text-yellow-300");
-        const restored = await ensureLocalModelLoaded(detail => {
-            activeModelLabel.textContent = "Restoring from cache · " + detail;
-        });
+        let restored;
+        try {
+            restored = await ensureLocalModelLoaded(detail => {
+                activeModelLabel.textContent = "Restoring from saved cache · " + detail;
+            });
+        } catch (firstError) {
+            // One automatic clean retry. The worker is rebuilt with CPU/WASM so a
+            // stale WebGPU context cannot block restoration on every page refresh.
+            console.warn("First automatic Qwen restore attempt failed; retrying with CPU/WASM:", firstError);
+            if (localModelWorker) {
+                try { localModelWorker.terminate(); } catch (_) {}
+                localModelWorker = null;
+            }
+            localModelIsReady = false;
+            localModelDevice = "";
+            localModelLoadPromise = null;
+            if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
+            restored = await ensureLocalModelLoaded(detail => {
+                activeModelLabel.textContent = "Automatic restore retry · " + detail;
+            }, { forceWasm: true });
+        }
         activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · restored";
+        loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
         localModelStorageReport = await requestPersistentModelStorage();
         const verified = await verifyLocalModelCache();
         updateLocalModelStorageLabel(localModelStorageReport, verified);
-        setStatus("My AI restored from browser cache", "text-green-400");
-        recordRuntimeEvent("local_model_restored_from_cache", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", cachedBeforeLoad: restored.cached === true }, true);
+        if (verified.pipelineCached || verified.modelEntries > 0) setLocalModelSavedMarker(verified, localModelStorageReport);
+        setStatus("My AI restored automatically", "text-green-400");
+        recordRuntimeEvent("local_model_restored_from_cache", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", savedOnceMarker: Boolean(savedMarker), cachedBeforeLoad: restored.cached === true }, true);
     } catch (error) {
-        activeModelLabel.textContent = "Qwen cache found, but automatic restore failed";
-        loadLocalModelBtn.textContent = "Retry Load / Save My AI";
+        cachedModelRestoreStarted = false;
+        activeModelLabel.textContent = "Automatic Qwen restore failed · will retry when online";
+        loadLocalModelBtn.textContent = "Retry My AI Restore";
         setStatus("My AI restore failed", "text-red-400");
-        showFailoverNotification("My AI's cached model could not be restored after refresh: " + String(error && error.message || error) + ". Your cached files have not been deliberately deleted; use Load My AI to retry.", "error");
+        showFailoverNotification("AI Hub tried twice to restore your saved model but could not finish. Your saved-once marker and cached files were kept. It will try again when the browser reconnects; details: " + String(error && error.message || error), "error");
     } finally {
         loadLocalModelBtn.disabled = false;
     }
@@ -6160,7 +6307,8 @@ async function restoreCachedLocalModelOnStartup() {
 
 function isRetryableLocalWorkerFailure(error) {
     const message = String(error && error.message || error || "");
-    return /stopped reporting progress or generating text|local model worker stopped unexpectedly|worker was restarted after another request timed out|worker.*terminated unexpectedly/i.test(message);
+    if (error && error.name === "AbortError") return false;
+    return /stopped reporting progress or generating text|local model worker stopped unexpectedly|worker was restarted after another request timed out|worker.*terminated unexpectedly|failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|webgpu.*(?:lost|device|failed)|device lost/i.test(message);
 }
 
 async function runLocalModel(promptMessages, callbacks = {}) {
@@ -6193,6 +6341,7 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                     outputTokenBudget: currentBlock
                 }, {
                     onProgress: callbacks.onProgress,
+                    onAccepted: callbacks.onAccepted,
                     onToken: piece => {
                         const chunk = String(piece || "");
                         streamedBlock += chunk;
@@ -6608,6 +6757,85 @@ function fastModeShouldSearchWikipedia(text) {
 // 11. CHAT SEND
 // ====================================================
 
+// Active-request state. Stop only becomes available after a processor or the
+// selected answer model has received the request payload.
+let activeRequestAbortController = null;
+let activeRequestAccepted = false;
+let activeRequestStopRequested = false;
+let activeRequestOriginalText = "";
+
+function updateSendButtonMode(mode) {
+    if (!sendBtn) return;
+    sendBtn.classList.remove("bg-blue-600", "hover:bg-blue-500", "bg-red-700", "hover:bg-red-600", "bg-gray-700");
+    if (mode === "stop") {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Stop";
+        sendBtn.title = "Stop the current AI request";
+        sendBtn.setAttribute("aria-label", "Stop current request");
+        sendBtn.classList.add("bg-red-700", "hover:bg-red-600");
+    } else if (mode === "stopping") {
+        sendBtn.disabled = true;
+        sendBtn.textContent = "Stopping…";
+        sendBtn.title = "Cancelling the current request";
+        sendBtn.setAttribute("aria-label", "Stopping request");
+        sendBtn.classList.add("bg-gray-700");
+    } else if (mode === "sending") {
+        sendBtn.disabled = true;
+        sendBtn.textContent = "Sending…";
+        sendBtn.title = "Waiting for the selected AI to accept the prompt";
+        sendBtn.setAttribute("aria-label", "Sending request");
+        sendBtn.classList.add("bg-blue-600", "hover:bg-blue-500");
+    } else {
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Send";
+        sendBtn.title = "Send message";
+        sendBtn.setAttribute("aria-label", "Send message");
+        sendBtn.classList.add("bg-blue-600", "hover:bg-blue-500");
+    }
+}
+
+function markActiveRequestAccepted(source) {
+    if (!isSending || activeRequestStopRequested || activeRequestAccepted) return;
+    activeRequestAccepted = true;
+    updateSendButtonMode("stop");
+    if (source && requestAnimationFrame) requestAnimationFrame(() => {
+        if (isSending && activeRequestAccepted && !activeRequestStopRequested) sendBtn.title = "The request was handed to " + String(source) + ". Click to stop.";
+    });
+}
+
+function terminateLocalModelWorkerForStop() {
+    const activeLocalCommand = Array.from(localModelRequests.values()).some(pending => pending && (pending.type === "generate" || pending.type === "load"));
+    if (!activeLocalCommand) return false;
+    const stopError = new Error("The request was stopped by the user.");
+    stopError.name = "AbortError";
+    const worker = localModelWorker;
+    localModelWorker = null;
+    localModelIsReady = false;
+    localModelDevice = "";
+    localModelLoadPromise = null;
+    if (worker) { try { worker.terminate(); } catch (_) {} }
+    if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
+    Array.from(localModelRequests.values()).forEach(pending => pending.reject(stopError));
+    localModelRequests.clear();
+    return true;
+}
+
+function stopActiveRequest() {
+    if (!isSending || !activeRequestAccepted || activeRequestStopRequested) return;
+    activeRequestStopRequested = true;
+    updateSendButtonMode("stopping");
+    setStatus("Stopping current request", "text-yellow-300");
+    try { if (activeRequestAbortController) activeRequestAbortController.abort(); } catch (_) {}
+    terminateLocalModelWorkerForStop();
+}
+
+function throwIfActiveRequestStopped() {
+    if (!activeRequestStopRequested) return;
+    const error = new Error("The current request was stopped by the user.");
+    error.name = "AbortError";
+    throw error;
+}
+
 // Stops overlapping submissions before any asynchronous initialization or
 // status checks can yield control back to another Enter/click event.
 let sendInvocationLocked = false;
@@ -6634,10 +6862,11 @@ async function handleSend() {
     } finally {
         // Never leave the composer disabled after an unexpected early failure.
         isSending = false;
-        if (sendBtn) {
-            sendBtn.disabled = false;
-            sendBtn.innerText = "Send";
-        }
+        activeRequestAbortController = null;
+        activeRequestAccepted = false;
+        activeRequestStopRequested = false;
+        activeRequestOriginalText = "";
+        updateSendButtonMode("send");
         sendInvocationLocked = false;
     }
 }
@@ -6651,8 +6880,8 @@ async function handleSendOnce() {
     const instantSocialCandidate = attachmentQueue.length === 0 && !attachmentUploading && !attachmentsToSend.length && (fastMode || isPersonalAI(modelSelect.value)) && Boolean(getInstantSocialReply(text));
     if (!text && !attachmentsToSend.length) return;
     // A real user request takes priority over background cache restoration.
-    // The model will load on demand only if this request actually needs Qwen.
-    localModelStartupRestoreCancelledForSession = true;
+    // The idle scheduler pauses during requests and resumes afterward; do not
+    // cancel restoration permanently for this page session.
 
     // Social openers need no model or Drive lookup. Respond before awaiting
     // IndexedDB chat-history initialization; queue the two chat records and
@@ -6736,8 +6965,11 @@ async function handleSendOnce() {
     }
 
     isSending = true;
-    sendBtn.disabled = true;
-    sendBtn.innerText = "Sending...";
+    activeRequestAbortController = typeof AbortController === "function" ? new AbortController() : null;
+    activeRequestAccepted = false;
+    activeRequestStopRequested = false;
+    activeRequestOriginalText = text;
+    updateSendButtonMode("sending");
     userInput.value = "";
     userInput.style.height = "auto";
 
@@ -6779,6 +7011,7 @@ async function handleSendOnce() {
     let lastProgressStageTitle = "Request accepted";
     let lastProgressStageAt = performance.now();
     const updateRequestProgress = (title, detail = "") => {
+        throwIfActiveRequestStopped();
         const now = performance.now();
         const previousDurationMs = Math.max(0, now - lastProgressStageAt);
         if (lastProgressStageTitle && previousDurationMs >= 250) {
@@ -6861,6 +7094,7 @@ async function handleSendOnce() {
                 driveData = await apiRequest({ action: "fastReplyContext", messages: messages });
                 if (!driveData || driveData.ok !== true) throw new Error(driveData && driveData.error ? driveData.error : "Fast Knowledge could not be checked.");
             } catch (fastKnowledgeError) {
+                throwIfActiveRequestStopped();
                 smartSearchWarning = "Fast Knowledge lookup failed: " + String(fastKnowledgeError && fastKnowledgeError.message || fastKnowledgeError);
                 driveData = {
                     ok: true,
@@ -6903,6 +7137,9 @@ async function handleSendOnce() {
                     personalMode: personalMode,
                     smartSearchEnabled: smartMode,
                     manualSearchEnabled: manualSearchRequested
+                }, {
+                    onAccepted: () => markActiveRequestAccepted("the processor"),
+                    onRetry: info => updateRequestProgress("Processor request failed temporarily · retrying", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
                 });
                 if (!processorResult || processorResult.ok !== true || !processorResult.processorPlan) {
                     throw new Error(processorResult && processorResult.error ? processorResult.error : "The processor did not return a usable plan.");
@@ -6937,6 +7174,7 @@ async function handleSendOnce() {
                     webSearchNeeded: Boolean(processorPlan.smartSearch && processorPlan.smartSearch.needsWebSearch)
                 }, true);
             } catch (processorError) {
+                throwIfActiveRequestStopped();
                 processorPlanWarning = "External processor planning was unavailable: " + String(processorError && processorError.message || processorError) + ". The built-in local processor and Smart Search rules will continue.";
                 updateRequestProgress("Processor fallback: using local rules", processorPlanWarning);
                 processorPlan = null;
@@ -7013,6 +7251,7 @@ async function handleSendOnce() {
                     localChatHistoryContext = buildLocalChatHistoryContext(text, 7000);
                 }
             } catch (contextError) {
+                throwIfActiveRequestStopped();
                 const fallbackRoute = smartPlan && smartPlan.route
                     ? smartPlan.route
                     : (requestLooksLikeWebResearch(text) ? "web-research" : (/\b(my|mine|our|remember|previous chat|my project|my code)\b/i.test(text) ? "drive-memory" : "general-knowledge"));
@@ -7071,6 +7310,7 @@ async function handleSendOnce() {
                         updateRequestProgress("Fast Reply found a Wikipedia source", "One article introduction was retrieved. My AI will produce a concise answer and cite the supplied source.");
                     }
                 } catch (fastSearchError) {
+                throwIfActiveRequestStopped();
                     smartSearchWarning = (smartSearchWarning ? smartSearchWarning + "\n" : "") + "Quick Wikipedia lookup failed: " + String(fastSearchError && fastSearchError.message || fastSearchError);
                 }
             }
@@ -7105,6 +7345,7 @@ async function handleSendOnce() {
                     driveData.trainingMatches = driveData.trainingMatches.slice(0, 5);
                 }
             } catch (searchError) {
+                throwIfActiveRequestStopped();
                 smartSearchWarning = (smartSearchWarning ? smartSearchWarning + "\n" : "") + "Initial web search failed: " + String(searchError && searchError.message || searchError);
                 console.warn("Initial web search failed:", searchError);
             }
@@ -7157,6 +7398,7 @@ async function handleSendOnce() {
                     if (!previousWebContext) smartWebContext = fallbackWebContext;
                 }
             } catch (fallbackError) {
+                throwIfActiveRequestStopped();
                 smartSearchWarning = (smartSearchWarning ? smartSearchWarning + "\n" : "") + "Web fallback failed: " + String(fallbackError && fallbackError.message || fallbackError);
                 console.warn("Web fallback failed:", fallbackError);
             }
@@ -7211,6 +7453,7 @@ async function handleSendOnce() {
                         updateRequestProgress("Source sufficiency checked", String(evidenceReview.reason).slice(0, 220));
                     }
                 } catch (evidenceReviewError) {
+                throwIfActiveRequestStopped();
                     smartSearchWarning = [smartSearchWarning, "Evidence sufficiency review was unavailable: " + String(evidenceReviewError && evidenceReviewError.message || evidenceReviewError)].filter(Boolean).join("\n");
                     updateRequestProgress("Evidence review unavailable", "The retrieved sources remain available; continuing without an additional search. " + String(evidenceReviewError && evidenceReviewError.message || evidenceReviewError));
                 }
@@ -7299,6 +7542,7 @@ async function handleSendOnce() {
                     inputTokenBudget: processorInputBudget,
                     maxOutputTokenBudget: effectiveMaxOutputTokens,
                     onProgress: detail => updateRequestProgress("Loading My AI", detail),
+                    onAccepted: () => markActiveRequestAccepted("My AI / Qwen"),
                     onRetry: info => {
                         streamedReply = "";
                         requestProgress.update("Automatic retry " + info.attempt + "/" + info.maxAttempts + " · restarting My AI", info.detail);
@@ -7383,6 +7627,9 @@ async function handleSendOnce() {
                 model: selectedModel,
                 messages: promptMessages,
                 knowledgeRoute: driveData.smartRoute && driveData.smartRoute.route || "general-knowledge"
+            }, {
+                onAccepted: () => markActiveRequestAccepted(getModelLabel(selectedModel)),
+                onRetry: info => updateRequestProgress("Backup model request failed temporarily · retrying", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
             });
             if (!data || data.ok !== true) throw new Error(data && data.error ? data.error : "The selected backup model did not return a valid response.");
             data.trainingKnowledgeWarning = String(driveData.trainingWarning || "");
@@ -7592,6 +7839,20 @@ async function handleSendOnce() {
         }
 
     } catch (error) {
+        if (activeRequestStopRequested || (error && error.name === "AbortError" && activeRequestStopRequested)) {
+            const stopText = "The request was stopped. The text has been returned to the message box so you can edit it or send it again.";
+            if (requestProgress) requestProgress.complete("Stopped by you", stopText);
+            if (userInput && !userInput.value.trim()) {
+                userInput.value = activeRequestOriginalText || text;
+                userInput.style.height = "auto";
+                userInput.style.height = Math.min(userInput.scrollHeight, 180) + "px";
+            }
+            clearPendingRequestDraft();
+            appendMessage("assistant", "⏹ Request stopped. You can edit the restored prompt and send it again.");
+            setStatus("Request stopped", "text-yellow-300");
+            recordRuntimeEvent("request_stopped_by_user", { model: selectedModel, requestCharacters: String(activeRequestOriginalText || text).length }, false);
+            return;
+        }
         const rootReason = String(error && error.message || error || "An unexpected error occurred.");
         const fallbackReasons = String(smartSearchWarning || "").trim();
         const completeFailure = rootReason + (fallbackReasons ? "\n\nSearch/retrieval attempts and warnings:\n" + fallbackReasons : "");
@@ -7609,14 +7870,23 @@ async function handleSendOnce() {
         console.error(error);
     } finally {
         isSending = false;
-        sendBtn.disabled = false;
-        sendBtn.innerText = "Send";
+        activeRequestAbortController = null;
+        activeRequestAccepted = false;
+        activeRequestStopRequested = false;
+        activeRequestOriginalText = "";
+        updateSendButtonMode("send");
         userInput.focus();
         schedulePassiveWorkDrain(5000);
     }
 }
 
-sendBtn.addEventListener("click", handleSend);
+sendBtn.addEventListener("click", () => {
+    if (isSending && activeRequestAccepted) {
+        stopActiveRequest();
+        return;
+    }
+    handleSend();
+});
 
 userInput.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.repeat) {
@@ -7941,6 +8211,12 @@ function scheduleCachedLocalModelRestore() {
     }
 }
 scheduleCachedLocalModelRestore();
+window.addEventListener("online", () => {
+    if (getLocalModelSavedMarker() && !localModelIsReady && !isSending) {
+        cachedModelRestoreStarted = false;
+        setTimeout(() => restoreCachedLocalModelOnStartup().catch(error => console.warn("Online Qwen restore retry failed:", error)), 1200);
+    }
+});
 flushRuntimeEventQueue();
 updateUsageDisplay();
 updateAlertButtons();
