@@ -40,6 +40,23 @@
             #chatSidebarBackdrop.open { display: block; position: fixed; inset: 0; z-index: 69; background: #0009; }
             #chatWorkspace { min-height: 0; }
         }
+        /* Explicit layout preference: auto follows the viewport; mobile/computer can be forced. */
+        :root[data-layout-mode="mobile"] #chatSidebar { position:fixed; z-index:70; top:0; bottom:0; left:0; width:min(84vw,310px); flex:0 0 min(84vw,310px); transform:translateX(-105%); transition:transform .2s ease; box-shadow:18px 0 45px #0008; }
+        :root[data-layout-mode="mobile"] #chatSidebar.open { transform:translateX(0); }
+        :root[data-layout-mode="mobile"] #chatSidebarBackdrop.open { display:block; position:fixed; inset:0; z-index:69; background:#0009; }
+        :root[data-layout-mode="mobile"] #toggleChatsBtn { display:inline-flex !important; }
+        :root[data-layout-mode="mobile"] body > header { max-height:44dvh; overflow-y:auto; overscroll-behavior:contain; }
+        :root[data-layout-mode="mobile"] .model-selector { width:100%; min-width:0; }
+        :root[data-layout-mode="mobile"] #chatWorkspace { min-height:0; min-width:0; }
+        :root[data-layout-mode="desktop"] #chatSidebar { position:relative !important; z-index:1 !important; top:auto !important; bottom:auto !important; left:auto !important; width:260px !important; flex:0 0 260px !important; transform:none !important; transition:none !important; box-shadow:none !important; }
+        :root[data-layout-mode="desktop"] #chatSidebarBackdrop { display:none !important; }
+        :root[data-layout-mode="desktop"] #toggleChatsBtn { display:none !important; }
+        :root[data-layout-mode="desktop"] #chatWorkspace { min-width:720px; }
+        :root[data-layout-mode="desktop"] body { overflow-x:auto; }
+        :root[data-layout-mode="desktop"] body > header { max-height:none; overflow-y:visible; overscroll-behavior:auto; }
+        @media (max-width: 640px) {
+            :root[data-layout-mode="desktop"] .model-selector { width:auto; min-width:16rem; }
+        }
         #userInput { max-height: 180px; }
         .message-bubble { overflow-wrap: anywhere; }
         .ai-code-block {
@@ -149,6 +166,7 @@
         @keyframes aiDotBounce { 0%, 60%, 100% { transform:translateY(0); opacity:.38; } 30% { transform:translateY(-.22rem); opacity:1; } }
         .ai-progress-meta { display:flex; flex-wrap:wrap; gap:.35rem .85rem; color:#94a3b8; font-size:.68rem; margin-top:.28rem; font-variant-numeric:tabular-nums; }
         .ai-progress-meta span { white-space:nowrap; }
+        .ai-progress-estimate { color:#64748b; opacity:.72; font-size:.61rem; font-weight:400; }
         .ai-progress-steps { display:flex; flex-direction:column; gap:.48rem; margin-top:.5rem; }
         @media (prefers-reduced-motion: reduce) { .ai-progress-dot, .ai-progress-spinner, .ai-progress-step.active .ai-progress-step-mark { animation:none !important; } }
         .ai-progress-step { display:grid; grid-template-columns:1.1rem minmax(0,1fr); gap:.55rem; align-items:start; color:#94a3b8; font-size:.76rem; }
@@ -219,6 +237,15 @@
         <label id="smartModeControl" class="flex items-center gap-2 text-sm cursor-pointer bg-blue-950/50 px-3 py-2 rounded-lg border border-blue-800" title="Automatically checks saved conversations for personal references and searches Wikipedia when current information is useful.">
             <input type="checkbox" id="smartModeToggle" class="accent-blue-500">
             <span>🧠 Smart Search</span>
+        </label>
+
+        <label id="layoutModeControl" class="flex items-center gap-2 text-xs bg-gray-800 px-3 py-2 rounded-lg border border-gray-700" title="Automatically adapt the layout to this screen, or choose a layout manually.">
+            <span>Layout</span>
+            <select id="layoutModeSelect" class="bg-gray-950 border border-gray-700 rounded px-2 py-1 text-xs" aria-label="Layout mode">
+                <option value="auto">Auto</option>
+                <option value="mobile">Mobile</option>
+                <option value="desktop">Computer</option>
+            </select>
         </label>
 
         <label class="flex items-center gap-2 text-xs bg-gray-800 px-3 py-2 rounded-lg border border-gray-700" title="Choose how much context memory the local model may use. Auto is safest for this computer.">
@@ -378,21 +405,7 @@ Research source: Wikipedia. Every successfully processed source is archived with
         <div class="bg-gray-800 border border-gray-700 p-4 rounded-2xl max-w-[90%] md:max-w-[85%] text-sm leading-relaxed whitespace-pre-wrap">
 Welcome to AI Hub!
 
-Select Browser Local AI and start chatting.
-
-BROWSER-LOCAL MODEL:
-• Qwen 2.5 0.5B · 4-bit quantized
-• Runs in a browser worker on this computer
-• Uses WebGPU when available; otherwise CPU/WASM
-
-NO HOSTED INFERENCE:
-When My AI is selected, prompts and replies stay in the browser. If you manually select Gemini, Groq or OpenRouter, that provider receives the prompt context for that request. Cloudflare and Colab are not included. The first local model download is about 786 MB plus runtime files; the browser cache is subject to storage limits.
-
-DRIVE MEMORY:
-Relevant conversation records, trained research notes and common-knowledge entries are retrieved from separate Drive files. New replies are saved to conversation memory and logged in the spreadsheet regardless of the selected model.
-
-MEDIA ARCHIVE:
-Original media and chunked pixel/frame evidence stay in this browser's IndexedDB. The local evidence archive targets up to 1 billion characters, subject to browser quota. The model receives selected summaries within a 12,288-token input budget, not the entire archive.
+Select My AI or a backup model and start chatting.
         </div>
     </div>
     </main>
@@ -501,6 +514,45 @@ const readAloudVoiceSelect = document.getElementById("readAloudVoiceSelect");
 const errorAudio = document.getElementById("errorAudio");
 const loadLocalModelBtn = document.getElementById("loadLocalModelBtn");
 const localModelStorageLabel = document.getElementById("localModelStorageLabel");
+const layoutModeSelect = document.getElementById("layoutModeSelect");
+const LAYOUT_MODE_KEY = "ai_hub_layout_mode_v1";
+let layoutViewportQuery = null;
+
+function applyResponsiveLayout() {
+    if (!layoutModeSelect) return;
+    const preference = ["auto", "mobile", "desktop"].includes(layoutModeSelect.value) ? layoutModeSelect.value : "auto";
+    const narrowViewport = Boolean(window.matchMedia && window.matchMedia("(max-width: 767px)").matches);
+    const coarseTouch = Boolean(window.matchMedia && window.matchMedia("(hover: none) and (pointer: coarse)").matches && window.innerWidth < 1100);
+    const activeMode = preference === "auto" ? ((narrowViewport || coarseTouch) ? "mobile" : "desktop") : preference;
+    document.documentElement.dataset.layoutMode = activeMode;
+    document.documentElement.dataset.layoutPreference = preference;
+    layoutModeSelect.title = preference === "auto" ? "Automatically using the " + (activeMode === "mobile" ? "mobile" : "computer") + " layout for this screen." : "Manually using the " + (activeMode === "mobile" ? "mobile" : "computer") + " layout.";
+    const chatButton = document.getElementById("toggleChatsBtn");
+    if (chatButton && activeMode !== "mobile") {
+        chatButton.setAttribute("aria-expanded", "false");
+        const sidebar = document.getElementById("chatSidebar");
+        const backdrop = document.getElementById("chatSidebarBackdrop");
+        if (sidebar) sidebar.classList.remove("open");
+        if (backdrop) backdrop.classList.remove("open");
+    }
+}
+
+(function initializeResponsiveLayout() {
+    if (!layoutModeSelect) return;
+    const saved = localStorage.getItem(LAYOUT_MODE_KEY);
+    layoutModeSelect.value = ["auto", "mobile", "desktop"].includes(saved) ? saved : "auto";
+    layoutModeSelect.addEventListener("change", () => {
+        localStorage.setItem(LAYOUT_MODE_KEY, layoutModeSelect.value);
+        applyResponsiveLayout();
+    });
+    if (window.matchMedia) {
+        layoutViewportQuery = window.matchMedia("(max-width: 767px), (hover: none) and (pointer: coarse)");
+        if (layoutViewportQuery.addEventListener) layoutViewportQuery.addEventListener("change", applyResponsiveLayout);
+        else if (layoutViewportQuery.addListener) layoutViewportQuery.addListener(applyResponsiveLayout);
+    }
+    window.addEventListener("resize", applyResponsiveLayout, { passive: true });
+    applyResponsiveLayout();
+})();
 
 const openTrainingBtn = document.getElementById("openTrainingBtn");
 const trainingPanel = document.getElementById("trainingPanel");
@@ -3469,6 +3521,7 @@ function createAssistantProgressTracker(messageWrapper, query = "", model = "", 
         elapsedLabel.textContent = "Elapsed: " + formatProgressClock(elapsed);
         meta.appendChild(elapsedLabel);
         const estimateLabel = document.createElement("span");
+        estimateLabel.className = "ai-progress-estimate";
         if (stopped) {
             estimateLabel.textContent = "Estimated total: " + formatProgressClock(estimate.min) + "–" + formatProgressClock(estimate.max);
         } else if (elapsed > estimate.max) {
@@ -3479,11 +3532,6 @@ function createAssistantProgressTracker(messageWrapper, query = "", model = "", 
             estimateLabel.textContent = (estimateRevision ? "Updated estimate: " : "Est. remaining: ") + formatProgressClock(remainingMin) + "–" + formatProgressClock(Math.max(remainingMin, remainingMax));
         }
         meta.appendChild(estimateLabel);
-        if (estimateSource) {
-            const sourceLine = document.createElement("span");
-            sourceLine.textContent = estimateSource;
-            meta.appendChild(sourceLine);
-        }
         content.appendChild(meta);
 
         const visibleSteps = steps.slice(-10);
@@ -3567,7 +3615,6 @@ function createAssistantProgressTracker(messageWrapper, query = "", model = "", 
         estimateRevision++;
         lastEstimateRecalculationAt = elapsed;
         estimateSource = "Recalculated from elapsed time and the current processing stage";
-        activeDetail = (activeDetail ? activeDetail + " " : "") + "The initial estimate was exceeded; the remaining range has been recalculated using actual elapsed time and current progress.";
     }
 
     function tick() {
@@ -5152,7 +5199,11 @@ async function refreshServerStatus() {
 // are downloaded (first run); prompts and generated replies are not sent to
 // the model host. Drive calls below are storage/search operations only.
 
-const LOCAL_MODEL_WORKER_SOURCE = String.raw`import { pipeline, TextStreamer, env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+const LOCAL_MODEL_WORKER_SOURCE = String.raw`import * as Transformers from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+const pipeline = Transformers.pipeline;
+const TextStreamer = Transformers.TextStreamer;
+const env = Transformers.env;
+const ModelRegistry = Transformers.ModelRegistry || null;
 
 let generator = null;
 let actualDevice = "wasm";
@@ -5165,16 +5216,50 @@ function send(id, type, extra) {
   self.postMessage(Object.assign({ id: id, type: type }, extra || {}));
 }
 
-async function loadModel(id) {
-  if (generator) {
-    send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: true });
-    return;
-  }
+function configureModelCache() {
+  // Keep the existing default bucket so previously downloaded Qwen files remain reusable.
   env.useBrowserCache = true;
   env.useWasmCache = true;
   env.cacheKey = "transformers-cache";
   env.allowRemoteModels = true;
   env.allowLocalModels = false;
+}
+
+async function isQwenPipelineCached() {
+  configureModelCache();
+  if (ModelRegistry && typeof ModelRegistry.is_pipeline_cached === "function") {
+    try {
+      return Boolean(await ModelRegistry.is_pipeline_cached("text-generation", MODEL_ID, { dtype: "q4" }));
+    } catch (error) {
+      send(0, "progress", { message: "The built-in model-cache check was unavailable; checking browser cache entries instead. " + String(error && error.message || error) });
+    }
+  }
+  try {
+    if (typeof caches === "undefined") return false;
+    const names = await caches.keys();
+    for (const name of names) {
+      const bucket = await caches.open(name);
+      const requests = await bucket.keys();
+      if (requests.some(request => /Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(decodeURIComponent(String(request.url || ""))))) return true;
+    }
+  } catch (error) {
+    return false;
+  }
+  return false;
+}
+
+async function checkModelCache(id) {
+  const cached = await isQwenPipelineCached();
+  send(id, "cacheStatus", { cached: cached, model: MODEL_ID, cacheKey: env.cacheKey });
+}
+
+async function loadModel(id) {
+  if (generator) {
+    send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: true });
+    return;
+  }
+  configureModelCache();
+  const cachedBeforeLoad = await isQwenPipelineCached();
   const progress_callback = function(progress) {
     send(id, "progress", { progress: progress });
   };
@@ -5208,7 +5293,7 @@ async function loadModel(id) {
     });
     actualDevice = "wasm";
   }
-  send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: false });
+  send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: cachedBeforeLoad });
 }
 
 function tokenCount(messages) {
@@ -5265,6 +5350,10 @@ self.onmessage = async function(event) {
   const data = event.data || {};
   const id = data.id;
   try {
+    if (data.type === "cacheStatus") {
+      await checkModelCache(id);
+      return;
+    }
     if (data.type === "load") {
       await loadModel(id);
       return;
@@ -5349,10 +5438,14 @@ function getLocalModelWorker() {
             if (pending.onToken) pending.onToken(String(data.text || ""));
             return;
         }
+        if (data.type === "cacheStatus") {
+            pending.resolve({ cached: data.cached === true, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cacheKey: data.cacheKey || "transformers-cache" });
+            return;
+        }
         if (data.type === "ready") {
             localModelIsReady = true;
             localModelDevice = data.device || "wasm";
-            pending.resolve({ device: localModelDevice, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct" });
+            pending.resolve({ device: localModelDevice, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cached: data.cached === true });
             return;
         }
         if (data.type === "done") {
@@ -5462,34 +5555,52 @@ async function requestPersistentModelStorage() {
 
 async function inspectLocalModelBrowserCache() {
     if (typeof caches === "undefined" || !caches || typeof caches.keys !== "function") {
-        return { supported: false, cacheFound: false, entries: 0, modelEntries: 0 };
+        return { supported: false, cacheFound: false, entries: 0, modelEntries: 0, pipelineCached: false };
     }
     try {
         const names = await caches.keys();
-        if (!names.includes(LOCAL_MODEL_CACHE_NAME)) {
-            return { supported: true, cacheFound: false, entries: 0, modelEntries: 0, cacheNames: names };
+        let entries = 0;
+        let modelEntries = 0;
+        const matchedUrls = [];
+        for (const name of names) {
+            const cache = await caches.open(name);
+            const requests = await cache.keys();
+            entries += requests.length;
+            for (const request of requests) {
+                let url = String(request && request.url || "");
+                try { url = decodeURIComponent(url); } catch (_) {}
+                if (/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) {
+                    modelEntries++;
+                    if (matchedUrls.length < 8) matchedUrls.push(url);
+                }
+            }
         }
-        const cache = await caches.open(LOCAL_MODEL_CACHE_NAME);
-        const requests = await cache.keys();
-        const modelEntries = requests.filter(request => {
-            let url = String(request && request.url || "");
-            try { url = decodeURIComponent(url); } catch (_) {}
-            return /Qwen2\.5-0\.5B-Instruct/i.test(url) || /onnx-community.*Qwen2/i.test(url);
-        }).length;
-        return { supported: true, cacheFound: true, entries: requests.length, modelEntries: modelEntries, cacheNames: names };
+        return { supported: true, cacheFound: names.length > 0, entries: entries, modelEntries: modelEntries, cacheNames: names, matchedUrls: matchedUrls };
     } catch (error) {
-        return { supported: true, cacheFound: false, entries: 0, modelEntries: 0, error: String(error && error.message || error) };
+        return { supported: true, cacheFound: false, entries: 0, modelEntries: 0, pipelineCached: false, error: String(error && error.message || error) };
     }
 }
 
+async function verifyLocalModelCache() {
+    let registry = { cached: false, supported: false };
+    try {
+        const result = await localWorkerCommand("cacheStatus", {}, { timeoutMs: 90000 });
+        registry = { cached: result.cached === true, supported: true, cacheKey: result.cacheKey };
+    } catch (error) {
+        registry.error = String(error && error.message || error);
+    }
+    const raw = await inspectLocalModelBrowserCache();
+    const pipelineCached = registry.cached || raw.modelEntries > 0;
+    return Object.assign({}, raw, { pipelineCached: pipelineCached, registrySupported: registry.supported, registryError: registry.error || "", cacheKey: registry.cacheKey || "transformers-cache" });
+}
 function updateLocalModelStorageLabel(storageReport, cacheReport) {
     if (!localModelStorageLabel) return;
     const storage = storageReport || localModelStorageReport || {};
     const cache = cacheReport || {};
-    if (cache.modelEntries > 0 && storage.persisted) {
-        localModelStorageLabel.textContent = "Qwen cache saved · persistent storage";
+    if ((cache.pipelineCached || cache.modelEntries > 0) && storage.persisted) {
+        localModelStorageLabel.textContent = "Qwen saved · persistent browser cache";
         localModelStorageLabel.className = "text-green-300";
-    } else if (cache.modelEntries > 0) {
+    } else if (cache.pipelineCached || cache.modelEntries > 0) {
         localModelStorageLabel.textContent = "Qwen cached · browser may evict";
         localModelStorageLabel.className = "text-yellow-300";
     } else if (cache.cacheFound && cache.entries > 0) {
@@ -5499,15 +5610,15 @@ function updateLocalModelStorageLabel(storageReport, cacheReport) {
         localModelStorageLabel.textContent = "Cache Storage unavailable";
         localModelStorageLabel.className = "text-yellow-300";
     } else {
-        localModelStorageLabel.textContent = "Model loaded · disk cache not verified";
+        localModelStorageLabel.textContent = cache.registryError ? "Qwen cache check unavailable" : "Qwen cache not detected";
         localModelStorageLabel.className = "text-yellow-300";
     }
     const usage = Number(storage.usage || 0);
     const quota = Number(storage.quota || 0);
     const storageNote = storage.persisted ? "Browser persistent storage was granted." : "Browser persistent storage was not confirmed; it may still clear cached data automatically.";
-    const cacheNote = cache.modelEntries > 0
-        ? cache.modelEntries + " Qwen-related cached file(s) found in " + LOCAL_MODEL_CACHE_NAME + "."
-        : (cache.cacheFound ? cache.entries + " cached asset(s) found, but the exact Qwen files were not identified." : "No Transformers.js model cache was verified yet.");
+    const cacheNote = cache.pipelineCached
+        ? "Transformers.js confirmed the Qwen text-generation pipeline is cached in " + (cache.cacheKey || LOCAL_MODEL_CACHE_NAME) + "."
+        : (cache.modelEntries > 0 ? cache.modelEntries + " Qwen-related cached file(s) found across browser cache buckets." : (cache.cacheFound ? cache.entries + " cached asset(s) found, but Qwen was not confirmed." : "No Transformers.js model cache was verified yet."));
     localModelStorageLabel.title = storageNote + " " + cacheNote + (quota ? " Browser storage usage: " + (usage / 1048576).toFixed(0) + " / " + (quota / 1048576).toFixed(0) + " MB." : "");
 }
 
@@ -5531,15 +5642,15 @@ async function saveLoadedLocalModelOnDevice() {
     try {
         await ensureLocalModelLoaded(detail => setStatus(detail, "text-yellow-300"));
         localModelStorageReport = await requestPersistentModelStorage();
-        const cacheReport = await inspectLocalModelBrowserCache();
+        const cacheReport = await verifyLocalModelCache();
         updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
         loadLocalModelBtn.textContent = "Save My AI on Device";
-        if (cacheReport.modelEntries > 0 && localModelStorageReport.persisted) {
+        if (cacheReport.pipelineCached && localModelStorageReport.persisted) {
             showFailoverNotification("My AI's Qwen model files were found in this browser's cache, and persistent storage is enabled. They should remain available across reloads unless site data is manually cleared.", "success");
-        } else if (cacheReport.modelEntries > 0) {
-            showFailoverNotification("Qwen model files are cached in this browser, but persistent storage was not granted. The browser may remove them later.", "warning");
+        } else if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
+            showFailoverNotification("Qwen is cached in this browser, but persistent storage was not granted. The browser may remove the cached files later.", "warning");
         } else {
-            showFailoverNotification("My AI is loaded in this tab, but the exact Qwen disk-cache files could not be verified. Check the storage status beside the model label; do not assume this is a portable backup.", "warning");
+            showFailoverNotification("My AI is loaded in this tab, but Transformers.js could not confirm that the complete Qwen pipeline is cached. " + (cacheReport.registryError || cacheReport.error || "Check site storage and retry the save check."), "warning");
         }
     } catch (error) {
         loadLocalModelBtn.textContent = "Retry Load / Save My AI";
@@ -5567,7 +5678,7 @@ async function ensureLocalModelLoaded(onProgress = null) {
         activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + result.device.toUpperCase();
         loadLocalModelBtn.textContent = "Save My AI on Device";
         setStatus("Local model ready", "text-green-400");
-        inspectLocalModelBrowserCache().then(cacheReport => updateLocalModelStorageLabel(localModelStorageReport, cacheReport)).catch(() => {});
+        verifyLocalModelCache().then(cacheReport => updateLocalModelStorageLabel(localModelStorageReport, cacheReport)).catch(() => {});
         recordRuntimeEvent("local_model_loaded", { model: result.model || LOCAL_MODEL_LABEL, device: result.device, cached: Boolean(result.cached), contextTokens: getEffectiveLocalContextBudget().inputTokens }, true);
         return result;
     }).catch(error => {
@@ -5586,6 +5697,40 @@ loadLocalModelBtn.addEventListener("click", async () => {
     await saveLoadedLocalModelOnDevice();
     if (localModelIsReady) setStatus("Local model ready", "text-green-400");
 });
+
+let cachedModelRestoreStarted = false;
+async function restoreCachedLocalModelOnStartup() {
+    if (cachedModelRestoreStarted || localModelIsReady) return;
+    cachedModelRestoreStarted = true;
+    try {
+        localModelStorageReport = await requestPersistentModelStorage();
+        const cacheReport = await verifyLocalModelCache();
+        updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
+        if (!cacheReport.pipelineCached) {
+            activeModelLabel.textContent = "My AI files not cached yet · select Load My AI";
+            return;
+        }
+        activeModelLabel.textContent = "Restoring Qwen from this browser's cache…";
+        loadLocalModelBtn.textContent = "Restoring My AI…";
+        setStatus("Restoring My AI from local cache", "text-yellow-300");
+        const restored = await ensureLocalModelLoaded(detail => {
+            activeModelLabel.textContent = "Restoring from cache · " + detail;
+        });
+        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · restored";
+        localModelStorageReport = await requestPersistentModelStorage();
+        const verified = await verifyLocalModelCache();
+        updateLocalModelStorageLabel(localModelStorageReport, verified);
+        setStatus("My AI restored from browser cache", "text-green-400");
+        recordRuntimeEvent("local_model_restored_from_cache", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", cachedBeforeLoad: restored.cached === true }, true);
+    } catch (error) {
+        activeModelLabel.textContent = "Qwen cache found, but automatic restore failed";
+        loadLocalModelBtn.textContent = "Retry Load / Save My AI";
+        setStatus("My AI restore failed", "text-red-400");
+        showFailoverNotification("My AI's cached model could not be restored after refresh: " + String(error && error.message || error) + ". Your cached files have not been deliberately deleted; use Load My AI to retry.", "error");
+    } finally {
+        loadLocalModelBtn.disabled = false;
+    }
+}
 
 async function runLocalModel(promptMessages, callbacks = {}) {
     await ensureLocalModelLoaded(callbacks.onProgress || null);
@@ -6906,6 +7051,9 @@ setInterval(() => {
 
 detectDeviceProfile();
 refreshDeviceStorageProfile();
+// If the complete Qwen pipeline is already cached, restore it automatically after refresh.
+// This rebuilds the in-memory session from disk cache; browser refreshes cannot preserve a live worker.
+setTimeout(() => restoreCachedLocalModelOnStartup().catch(error => console.warn("Automatic local model restore did not complete:", error)), 700);
 flushRuntimeEventQueue();
 updateUsageDisplay();
 updateAlertButtons();
