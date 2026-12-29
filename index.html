@@ -6167,23 +6167,55 @@ self.onmessage = async function(event) {
         send(id, "progress", { message: "Adjusted this output block to " + OUTPUT_TOKEN_BUDGET.toLocaleString() + " tokens to stay inside the model's remaining context window." });
       }
       let streamed = "";
-      const streamer = new TextStreamer(generator.tokenizer, {
-        skip_prompt: true,
-        skip_special_tokens: true,
-        callback_function: function(piece) {
-          const chunk = String(piece || "");
-          streamed += chunk;
-          send(id, "token", { text: chunk });
+      let output = null;
+      let generationAttempt = 0;
+      const maxInWorkerGenerationRetries = 1;
+      while (!output) {
+        streamed = "";
+        const streamer = new TextStreamer(generator.tokenizer, {
+          skip_prompt: true,
+          skip_special_tokens: true,
+          callback_function: function(piece) {
+            const chunk = String(piece || "");
+            streamed += chunk;
+            send(id, "token", { text: chunk });
+          }
+        });
+        try {
+          output = await generator(prepared.messages, {
+            max_new_tokens: OUTPUT_TOKEN_BUDGET,
+            do_sample: true,
+            temperature: 0.65,
+            top_p: 0.9,
+            repetition_penalty: 1.08,
+            streamer: streamer
+          });
+        } catch (generationError) {
+          const generationMessage = String(generationError && generationError.message || generationError);
+          const isMemoryFailure = /out of memory|oom|allocation failed|memory access out of bounds|cannot allocate/i.test(generationMessage);
+          const isLostWebGPU = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(generationMessage);
+          const isContextFailure = /context length|maximum sequence|too many tokens|position embedding|input too long/i.test(generationMessage);
+          if (generationAttempt >= maxInWorkerGenerationRetries || isMemoryFailure || isLostWebGPU || isContextFailure) {
+            // On a genuine WebGPU device loss, drop only the broken pipeline
+            // reference. The same worker can then load the CPU/WASM pipeline.
+            if (isLostWebGPU) {
+              generator = null;
+              actualDevice = "";
+              send(id, "progress", { message: "The WebGPU device was lost. The loaded GPU pipeline has been released; the recovery path will use CPU/WASM." });
+            }
+            throw generationError;
+          }
+          generationAttempt++;
+          send(id, "retry", {
+            attempt: generationAttempt,
+            maxAttempts: maxInWorkerGenerationRetries,
+            modelReused: true,
+            reason: generationMessage,
+            detail: "A temporary generation error occurred. Retrying inside the existing worker with the already-loaded Qwen model. Model weights are staying in memory; no model reload or download is being performed."
+          });
+          await new Promise(resolve => setTimeout(resolve, 250));
         }
-      });
-      const output = await generator(prepared.messages, {
-        max_new_tokens: OUTPUT_TOKEN_BUDGET,
-        do_sample: true,
-        temperature: 0.65,
-        top_p: 0.9,
-        repetition_penalty: 1.08,
-        streamer: streamer
-      });
+      }
       let reply = "";
       const generated = output && output[0] ? output[0].generated_text : null;
       if (Array.isArray(generated) && generated.length) {
@@ -6256,6 +6288,11 @@ function getLocalModelWorker() {
             if (pending.onToken) pending.onToken(String(data.text || ""));
             return;
         }
+        if (data.type === "retry") {
+            if (pending.touch) pending.touch();
+            if (typeof pending.onRetry === "function") pending.onRetry(data);
+            return;
+        }
         if (data.type === "cacheStatus") {
             pending.resolve({ cached: data.cached === true, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cacheKey: data.cacheKey || "transformers-cache" });
             return;
@@ -6280,7 +6317,15 @@ function getLocalModelWorker() {
             return;
         }
         if (data.type === "error") {
-            pending.reject(new Error(data.message || "Local model error."));
+            const message = String(data.message || "Local model error.");
+            // A lost WebGPU device invalidates the pipeline but not necessarily
+            // the worker itself. Mark it unloaded so recovery can initialize the
+            // CPU/WASM pipeline inside this same worker.
+            if (/webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(message)) {
+                localModelIsReady = false;
+                localModelDevice = "";
+            }
+            pending.reject(new Error(message));
         }
     });
     localModelWorker.addEventListener("error", event => {
@@ -6301,18 +6346,22 @@ function getLocalModelWorker() {
 function localWorkerCommand(type, payload, callbacks = {}) {
     const worker = getLocalModelWorker();
     const id = ++localModelRequestSequence;
-    const timeoutMs = Math.max(60000, Number(callbacks.timeoutMs) || (type === "load" ? 15 * 60 * 1000 : 8 * 60 * 1000));
+    // A long prompt prefill on CPU/WASM can produce no text for several minutes.
+    // Do not mistake that quiet period for a dead model and force a costly reload.
+    const defaultTimeoutMs = type === "load" ? 20 * 60 * 1000 : (type === "generate" ? 22 * 60 * 1000 : 3 * 60 * 1000);
+    const timeoutMs = Math.max(60000, Number(callbacks.timeoutMs) || defaultTimeoutMs);
     return new Promise((resolve, reject) => {
         let watchdog = null;
         const pending = {
             type: type,
             onProgress: callbacks.onProgress,
             onToken: callbacks.onToken,
+            onRetry: callbacks.onRetry,
             touch: () => {
                 if (watchdog) clearTimeout(watchdog);
                 watchdog = setTimeout(() => {
                     const minutes = Math.round(timeoutMs / 60000);
-                    const reason = "The local model worker stopped reporting progress or generating text for " + minutes + " minutes during " + type + ". The worker was stopped to prevent an endless wait. AI Hub will attempt one automatic recovery; if that also fails, check browser memory, model storage and the console.";
+                    const reason = "The local model worker stopped responding for " + minutes + " minutes during " + type + ". The worker was stopped after the extended idle window. A new worker is required only because this worker no longer exists; cached weights will be reused where available.";
                     pending.reject(new Error(reason));
                     const failedWorker = localModelWorker;
                     if (failedWorker) {
@@ -6652,7 +6701,7 @@ async function restoreCachedLocalModelOnStartup() {
 function isRetryableLocalWorkerFailure(error) {
     const message = String(error && error.message || error || "");
     if (error && error.name === "AbortError") return false;
-    return /stopped reporting progress or generating text|local model worker stopped unexpectedly|worker was restarted after another request timed out|worker.*terminated unexpectedly|failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|webgpu.*(?:lost|device|failed)|device lost/i.test(message);
+    return /stopped reporting progress or generating text|local model worker stopped responding|local model worker stopped unexpectedly|worker was restarted after another request timed out|worker.*terminated unexpectedly|failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|webgpu.*(?:lost|device|failed)|device lost/i.test(message);
 }
 
 async function runLocalModel(promptMessages, callbacks = {}) {
@@ -6696,6 +6745,19 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                         streamedBlock += chunk;
                         if (callbacks.onToken) callbacks.onToken(chunk);
                     },
+                    onRetry: info => {
+                        const detail = String(info && info.detail || "Retrying with the already-loaded local model; no reload is needed.");
+                        streamedBlock = "";
+                        const retryInfo = Object.assign({}, info || {}, {
+                            modelReused: true,
+                            preservedOutput: combinedReply,
+                            forceWasm: false,
+                            detail: detail
+                        });
+                        if (isSending && !activeRequestStopRequested) playRetrySound();
+                        if (callbacks.onRetry) callbacks.onRetry(retryInfo);
+                        else if (callbacks.onProgress) callbacks.onProgress(detail);
+                    },
                     timeoutMs: callbacks.timeoutMs
                 });
             } catch (error) {
@@ -6703,24 +6765,33 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                 retryAttempt++;
                 const reason = String(error && error.message || error);
                 if (isSending && !activeRequestStopRequested) playRetrySound();
+                const requiresWasmFallback = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(reason);
+                const workerStillExists = Boolean(localModelWorker);
                 const retryInfo = {
                     attempt: retryAttempt,
                     maxAttempts: maxAutomaticRetries,
                     reason: reason,
-                    forceWasm: true,
+                    forceWasm: requiresWasmFallback,
+                    modelReused: workerStillExists && localModelIsReady,
                     preservedOutput: combinedReply,
-                    detail: "The first generation attempt stopped responding. AI Hub discarded the incomplete current output block, kept any fully completed earlier blocks, restarted the worker, and is reloading Qwen with CPU/WASM before retrying the same request. The retry is automatic (" + retryAttempt + "/" + maxAutomaticRetries + ")."
+                    detail: workerStillExists && localModelIsReady
+                        ? "A temporary request failure occurred. Retrying with the already-loaded Qwen model; no reload or weight download is needed."
+                        : (requiresWasmFallback
+                            ? "The WebGPU execution device failed. The worker will recover using CPU/WASM; this rebuild is only for the failed execution backend."
+                            : "The worker itself stopped responding and had to be recreated. AI Hub will restore the model from its browser cache; it will not intentionally download the weights again if they are cached.")
                 };
                 if (callbacks.onRetry) callbacks.onRetry(retryInfo);
                 else if (callbacks.onProgress) callbacks.onProgress(retryInfo.detail);
                 streamedBlock = "";
-                await new Promise(resolve => setTimeout(resolve, 500));
+                await new Promise(resolve => setTimeout(resolve, 250));
                 try {
-                    await ensureLocalModelLoaded(detail => {
-                        if (callbacks.onProgress) callbacks.onProgress("Automatic retry · " + detail);
-                    }, { forceWasm: true });
+                    if (!localModelIsReady || !localModelWorker) {
+                        await ensureLocalModelLoaded(detail => {
+                            if (callbacks.onProgress) callbacks.onProgress("Automatic recovery · " + detail);
+                        }, requiresWasmFallback ? { forceWasm: true } : {});
+                    }
                 } catch (reloadError) {
-                    throw new Error("Automatic retry could not reload My AI after the worker stopped responding. First attempt: " + reason + " Model reload: " + String(reloadError && reloadError.message || reloadError));
+                    throw new Error("Automatic retry could not recover the local model. First attempt: " + reason + " Recovery: " + String(reloadError && reloadError.message || reloadError));
                 }
             }
         }
@@ -7033,10 +7104,10 @@ async function classifyKnowledgeWithLocalAI(query, answer, route, trainingMatche
             },
             onRetry: info => {
                 if (progress) {
-                    progress.update("Automatic retry · restarting My AI knowledge organization", info.detail);
-                    if (typeof progress.resetStream === "function") progress.resetStream("The incomplete classification attempt was discarded; retrying with a fresh CPU/WASM worker.");
+                    progress.update("Automatic retry · keeping My AI loaded for knowledge organization", info.detail);
+                    if (typeof progress.resetStream === "function") progress.resetStream(info.modelReused ? "The incomplete classification attempt was discarded; retrying with the already-loaded model." : "The worker failed; recovering it from the local model cache.");
                 }
-                recordRuntimeEvent("local_model_auto_retry", { task: "knowledge-classification", attempt: info.attempt, reason: String(info.reason || "").slice(0, 500), forceWasm: true }, true);
+                recordRuntimeEvent("local_model_auto_retry", { task: "knowledge-classification", attempt: info.attempt, reason: String(info.reason || "").slice(0, 500), forceWasm: Boolean(info.forceWasm), modelReused: Boolean(info.modelReused) }, true);
             },
             onToken: piece => {
                 classificationCharacters += String(piece || "").length;
@@ -7921,9 +7992,9 @@ async function handleSendOnce() {
                     onAccepted: () => markActiveRequestAccepted("My AI / Qwen"),
                     onRetry: info => {
                         streamedReply = "";
-                        requestProgress.update("Automatic retry " + info.attempt + "/" + info.maxAttempts + " · restarting My AI", info.detail);
-                        if (typeof requestProgress.resetStream === "function") requestProgress.resetStream("Restarting with a fresh worker and CPU/WASM. Incomplete text from this block was discarded; completed earlier blocks are retained.", info.preservedOutput || "");
-                        recordRuntimeEvent("local_model_auto_retry", { attempt: info.attempt, maxAttempts: info.maxAttempts, reason: String(info.reason || "").slice(0, 500), forceWasm: true }, true);
+                        requestProgress.update("Automatic retry " + info.attempt + "/" + info.maxAttempts + (info.modelReused ? " · keeping My AI loaded" : " · recovering model worker"), info.detail);
+                        if (typeof requestProgress.resetStream === "function") requestProgress.resetStream(info.modelReused ? "Retrying inside the existing model worker. Only incomplete text from this generation block was discarded; completed earlier blocks are retained." : "Recovering the model worker. Incomplete text from this block was discarded; completed earlier blocks are retained.", info.preservedOutput || "");
+                        recordRuntimeEvent("local_model_auto_retry", { attempt: info.attempt, maxAttempts: info.maxAttempts, reason: String(info.reason || "").slice(0, 500), forceWasm: Boolean(info.forceWasm), modelReused: Boolean(info.modelReused) }, true);
                     },
                     onBudgetExtension: info => updateRequestProgress("My AI reached its output allocation · negotiating more tokens", "Generated approximately " + Number(info.usedTokens || 0).toLocaleString() + " tokens. Requesting another block of " + Number(info.nextBlockTokens || 0).toLocaleString() + "; the total allowance expands as needed rather than stopping at a fixed answer-token ceiling."),
                     onToken: piece => {
