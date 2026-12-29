@@ -269,14 +269,14 @@
             </select>
         </label>
 
-        <label class="flex items-center gap-2 text-xs bg-gray-800 px-3 py-2 rounded-lg border border-gray-700" title="Choose how much context memory the local model may use. Auto is safest for this computer.">
+        <label class="flex items-center gap-2 text-xs bg-gray-800 px-3 py-2 rounded-lg border border-gray-700" title="Adjust input context, output available immediately, and how quickly the Processor can negotiate more capacity.">
             <span>Local RAM</span>
             <select id="ramBudgetSelect" class="bg-gray-950 border border-gray-700 rounded px-2 py-1 text-xs">
                 <option value="auto" selected>Auto</option>
-                <option value="2048">Low · 2K context</option>
-                <option value="4096">Balanced · 4K context</option>
-                <option value="8192">High · 8K context</option>
-                <option value="12288">Maximum · 12K context</option>
+                <option value="2048">Economy · 2K input start</option>
+                <option value="4096">Balanced · 4K input start</option>
+                <option value="8192">High · 8K input start</option>
+                <option value="12288">Maximum · 12K input start</option>
             </select>
         </label>
 
@@ -475,6 +475,8 @@ Select My AI or a backup model and start chatting.
 
 
 <audio id="errorAudio" src="error.mp3" preload="auto"></audio>
+<audio id="retryAudio" src="retry.mp3" preload="auto"></audio>
+<audio id="successAudio" src="success.mp3" preload="auto"></audio>
 
 <script>
 // ====================================================
@@ -487,8 +489,7 @@ const APPS_SCRIPT_URL =
 const DAILY_LIMIT = Number.MAX_SAFE_INTEGER;
 const LOCAL_MODEL_ID = "browser-local-qwen-0.5b";
 const LOCAL_MODEL_LABEL = "Browser Local Qwen 2.5 0.5B · 4-bit";
-const LOCAL_MODEL_INPUT_TOKEN_BUDGET = 12288;
-const LOCAL_MODEL_OUTPUT_HARD_CEILING = 32768; // The model context window and device estimate impose the real limit.
+const LOCAL_MODEL_CONTEXT_FALLBACK = 32768; // Replaced by Qwen config when the model is loaded; not a per-request output cap.
 const STATUS_REFRESH_INTERVAL = 30 * 60 * 1000;
 
 
@@ -535,6 +536,8 @@ const soundToggleBtn = document.getElementById("soundToggleBtn");
 const notificationToggleBtn = document.getElementById("notificationToggleBtn");
 const readAloudVoiceSelect = document.getElementById("readAloudVoiceSelect");
 const errorAudio = document.getElementById("errorAudio");
+const retryAudio = document.getElementById("retryAudio");
+const successAudio = document.getElementById("successAudio");
 const loadLocalModelBtn = document.getElementById("loadLocalModelBtn");
 const localModelStorageLabel = document.getElementById("localModelStorageLabel");
 const layoutModeSelect = document.getElementById("layoutModeSelect");
@@ -812,7 +815,7 @@ function detectDeviceProfile() {
         deviceProfile.ramMode = ramBudgetSelect.value;
         localStorage.setItem("ai_hub_ram_mode", ramBudgetSelect.value);
         updateDeviceProfileDisplay();
-        recordRuntimeEvent("ram_budget_changed", { mode: ramBudgetSelect.value, contextTokens: getEffectiveLocalContextBudget().inputTokens }, true);
+        recordRuntimeEvent("ram_budget_changed", getEffectiveLocalContextBudget(), true);
     });
     if (localStorage.getItem(DEVICE_PROFILE_LOGGED_KEY) !== "yes") {
         localStorage.setItem(DEVICE_PROFILE_LOGGED_KEY, "yes");
@@ -826,22 +829,34 @@ function detectDeviceProfile() {
     }
 }
 
-function getDeviceOutputTokenCeiling() {
-    const ram = Number(deviceProfile.reportedRamGB || 0);
-    const threads = Number(deviceProfile.hardwareThreads || 0);
-    // This is a conservative *planning ceiling*, not a claim that this much
-    // free RAM is guaranteed. The worker additionally clamps each block to the
-    // model's actual context window after counting the prompt tokens.
-    let ceiling = 4096; // Safe fallback when browser hardware information is hidden.
-    if (ram >= 8 && threads >= 8) ceiling = 24576;
-    else if (ram >= 6 && threads >= 4) ceiling = 16384;
-    else if (ram >= 4 && threads >= 4) ceiling = 8192;
-    return Math.max(1024, Math.min(LOCAL_MODEL_OUTPUT_HARD_CEILING, ceiling));
+function getRamNegotiationProfile() {
+    // The selector controls the current working grant and how aggressively
+    // the processor may negotiate more context. These are not permanent token
+    // ceilings: the only final ceiling is the loaded model's native context.
+    const profiles = {
+        "2048":  { label: "Economy", preferredInputTokens: 2048, inputReserveTokens: 8192, inputStepTokens: 512, outputStepTokens: 512, initialOutputShare: 0.40 },
+        "4096":  { label: "Balanced", preferredInputTokens: 4096, inputReserveTokens: 6144, inputStepTokens: 1024, outputStepTokens: 1024, initialOutputShare: 0.56 },
+        "8192":  { label: "High", preferredInputTokens: 8192, inputReserveTokens: 4096, inputStepTokens: 2048, outputStepTokens: 2048, initialOutputShare: 0.72 },
+        "12288": { label: "Maximum", preferredInputTokens: 12288, inputReserveTokens: 2048, inputStepTokens: 4096, outputStepTokens: 4096, initialOutputShare: 0.88 }
+    };
+    let selected = ramBudgetSelect ? String(ramBudgetSelect.value || "auto") : "auto";
+    if (selected === "auto") {
+        const automatic = Number(deviceProfile.contextTokens || 2048);
+        selected = automatic >= 12288 ? "12288" : (automatic >= 8192 ? "8192" : (automatic >= 4096 ? "4096" : "2048"));
+    }
+    return Object.assign({ mode: selected }, profiles[selected] || profiles["2048"]);
 }
 
-function estimateTaskOutputTokenBudget(query, maxOutputTokens) {
+function getModelContextOutputAvailability() {
+    // Planning estimate only. The worker uses the loaded model's actual native
+    // context and the measured prompt-token count before each generation block.
+    // This is not a lifetime output cap; continuation blocks can keep extending.
+    return Math.max(256, LOCAL_MODEL_CONTEXT_FALLBACK - 1024 - 64);
+}
+
+function estimateTaskOutputTokenBudget(query, availableOutputTokens) {
     const text = String(query || "").trim();
-    const max = Math.max(1024, Number(maxOutputTokens || getDeviceOutputTokenCeiling()));
+    const max = Math.max(96, Number(availableOutputTokens || getModelContextOutputAvailability()));
     let requested = 512;
     if (/^(hi|hello|hey|yo|sup)(?:\s+there)?(?:[,! ]+(?:how are you(?: doing)?|how's it going|what's up))?[?.!, ]*$/i.test(text) || /^how are you(?: doing)?[?.! ]*$/i.test(text) || /^(thanks|thank you|thx|bye|goodbye)[!.? ,]*$/i.test(text)) requested = 96;
     else if (/^[0-9\s()+\-*/.×÷=?]+$/.test(text) || /\b(what is|calculate|solve)\s+[0-9.()+\-*/×÷ ]+\??$/i.test(text)) requested = 160;
@@ -857,14 +872,26 @@ function estimateTaskOutputTokenBudget(query, maxOutputTokens) {
 }
 
 function getEffectiveLocalContextBudget(query = "") {
-    const selected = ramBudgetSelect ? ramBudgetSelect.value : "auto";
-    const inputTokens = selected === "auto" ? Number(deviceProfile.contextTokens || 2048) : Number(selected);
-    const maxOutputTokens = getDeviceOutputTokenCeiling();
-    const outputTokens = estimateTaskOutputTokenBudget(query, maxOutputTokens);
+    const profile = getRamNegotiationProfile();
+    const modelContextTokens = LOCAL_MODEL_CONTEXT_FALLBACK;
+    const inputTokens = profile.preferredInputTokens;
+    // Higher RAM settings reserve less of the model window and allow larger
+    // input expansion steps. More context can still be negotiated when needed.
+    const maxInputTokens = Math.max(inputTokens, modelContextTokens - profile.inputReserveTokens);
+    const maxOutputTokens = getModelContextOutputAvailability();
+    const availableOutputTokens = Math.max(96, Math.min(maxOutputTokens, Math.floor(maxOutputTokens * profile.initialOutputShare)));
+    const outputTokens = estimateTaskOutputTokenBudget(query, availableOutputTokens);
     return {
-        inputTokens: Math.max(1024, Math.min(12288, inputTokens)),
+        inputTokens: inputTokens,
+        preferredInputTokens: inputTokens,
+        maxInputTokens: maxInputTokens,
+        inputNegotiationStepTokens: profile.inputStepTokens,
+        outputNegotiationStepTokens: profile.outputStepTokens,
         outputTokens: outputTokens,
-        maxOutputTokens: maxOutputTokens
+        availableOutputTokens: availableOutputTokens,
+        maxOutputTokens: maxOutputTokens,
+        modelContextTokens: modelContextTokens,
+        ramMode: profile.label
     };
 }
 
@@ -874,8 +901,8 @@ function updateDeviceProfileDisplay() {
     const storageText = deviceProfile.storageQuotaBytes
         ? " · Storage " + (deviceProfile.storageUsageBytes / 1073741824).toFixed(1) + "/" + (deviceProfile.storageQuotaBytes / 1073741824).toFixed(1) + " GB"
         : "";
-    deviceProfileStatus.textContent = ramText + " · " + budget.inputTokens.toLocaleString() + " input · auto output ≤" + budget.maxOutputTokens.toLocaleString() + storageText;
-    deviceProfileStatus.title = "Estimated device RAM: " + (deviceProfile.reportedRamGB ? "about " + deviceProfile.reportedRamGB + " GB" : "not exposed by browser") + ". Hardware threads: " + (deviceProfile.hardwareThreads || "unknown") + ". Browser storage used/quota: " + (deviceProfile.storageQuotaBytes ? ((deviceProfile.storageUsageBytes / 1073741824).toFixed(2) + "/" + (deviceProfile.storageQuotaBytes / 1073741824).toFixed(2) + " GB") : "unavailable") + ". Input context budget: " + budget.inputTokens.toLocaleString() + " tokens. Output allocation is selected per request, up to " + budget.maxOutputTokens.toLocaleString() + " tokens on this device; the processor can request continuation blocks when a response reaches its allocation. The browser does not expose guaranteed free physical RAM; this is an estimate, not an exact memory allocation.";
+    deviceProfileStatus.textContent = ramText + " · " + budget.inputTokens.toLocaleString() + " input start · " + budget.availableOutputTokens.toLocaleString() + " output ready · expandable" + storageText;
+    deviceProfileStatus.title = "RAM mode: " + budget.ramMode + ". Preferred input: " + budget.inputTokens.toLocaleString() + " tokens; input starts at the selected amount and can negotiate past the current RAM-mode grant of " + budget.maxInputTokens.toLocaleString() + " by borrowing unused output context when necessary. Output initially available: " + budget.availableOutputTokens.toLocaleString() + "; more output can be negotiated in blocks up to the remaining Qwen model context (estimated at " + budget.modelContextTokens.toLocaleString() + "). Changing the RAM mode changes input availability, output initially available, reserved context and negotiation step size. The model's actual context and browser memory remain the ultimate constraints; browser APIs do not expose guaranteed free physical RAM.";
 }
 
 async function refreshDeviceStorageProfile() {
@@ -1177,6 +1204,88 @@ function playPingSound() {
     } catch (error) {
         console.warn("Ping sound could not play:", error);
     }
+}
+
+// Distinct UI sound for an automatic retry. This is intentionally softer
+// than the error alert so a recoverable retry is not confused with failure.
+function playRetryToneFallback() {
+    try {
+        unlockAudio();
+        if (!audioContext) return;
+        if (audioContext.state === "suspended") audioContext.resume();
+        const now = audioContext.currentTime;
+        [493.88, 659.25].forEach((frequency, index) => {
+            const start = now + index * 0.13;
+            const oscillator = audioContext.createOscillator();
+            const gain = audioContext.createGain();
+            oscillator.type = "triangle";
+            oscillator.frequency.setValueAtTime(frequency, start);
+            gain.gain.setValueAtTime(0.0001, start);
+            gain.gain.exponentialRampToValueAtTime(0.095, start + 0.012);
+            gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.095);
+            oscillator.connect(gain);
+            gain.connect(audioContext.destination);
+            oscillator.start(start);
+            oscillator.stop(start + 0.105);
+        });
+    } catch (error) { console.warn("Retry tone fallback could not play:", error); }
+}
+
+function playRetrySound() {
+    if (!soundsEnabled) return;
+    unlockAudio();
+    try {
+        if (retryAudio) {
+            retryAudio.currentTime = 0;
+            const playback = retryAudio.play();
+            if (playback && typeof playback.then === "function") {
+                playback.catch(() => playRetryToneFallback());
+                return;
+            }
+            return;
+        }
+    } catch (error) { console.warn("retry.mp3 could not play; using the built-in tone:", error); }
+    playRetryToneFallback();
+}
+
+function playSuccessToneFallback() {
+    try {
+        unlockAudio();
+        if (!audioContext) return;
+        if (audioContext.state === "suspended") audioContext.resume();
+        const now = audioContext.currentTime;
+        [659.25, 783.99, 987.77].forEach((frequency, index) => {
+            const start = now + index * 0.105;
+            const oscillator = audioContext.createOscillator();
+            const gain = audioContext.createGain();
+            oscillator.type = "sine";
+            oscillator.frequency.setValueAtTime(frequency, start);
+            gain.gain.setValueAtTime(0.0001, start);
+            gain.gain.exponentialRampToValueAtTime(0.12, start + 0.014);
+            gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.19);
+            oscillator.connect(gain);
+            gain.connect(audioContext.destination);
+            oscillator.start(start);
+            oscillator.stop(start + 0.2);
+        });
+    } catch (error) { console.warn("Success tone fallback could not play:", error); }
+}
+
+function playSuccessSound() {
+    if (!soundsEnabled) return;
+    unlockAudio();
+    try {
+        if (successAudio) {
+            successAudio.currentTime = 0;
+            const playback = successAudio.play();
+            if (playback && typeof playback.then === "function") {
+                playback.catch(() => playSuccessToneFallback());
+                return;
+            }
+            return;
+        }
+    } catch (error) { console.warn("success.mp3 could not play; using the built-in tone:", error); }
+    playSuccessToneFallback();
 }
 
 function playErrorSound() {
@@ -5816,6 +5925,7 @@ async function apiRequest(payload, options = {}) {
                 throw normalizedError;
             }
             const retryInfo = { attempt: attempt, maxAttempts: maxAttempts, reason: String(normalizedError.message || normalizedError) };
+            if (isSending && !activeRequestStopRequested) playRetrySound();
             if (typeof options.onRetry === "function") options.onRetry(retryInfo);
             else if (isSending && !activeRequestStopRequested) {
                 setStatus("Retrying " + action + " · " + attempt + "/" + maxAttempts, "text-yellow-300");
@@ -5867,8 +5977,7 @@ let generator = null;
 let actualDevice = "wasm";
 const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
 let INPUT_TOKEN_BUDGET = 2048;
-const MAX_OUTPUT_TOKEN_BUDGET = 32768;
-let OUTPUT_TOKEN_BUDGET = MAX_OUTPUT_TOKEN_BUDGET;
+let OUTPUT_TOKEN_BUDGET = 2048;
 
 function send(id, type, extra) {
   self.postMessage(Object.assign({ id: id, type: type }, extra || {}));
@@ -5965,12 +6074,13 @@ function tokenCount(messages) {
   catch (error) { return Math.ceil(source.length / 3.2) + messages.length * 4; }
 }
 
-function trimMessages(messages) {
+function trimMessages(messages, requestedLimit) {
+  const budgetLimit = Math.max(1024, Number(requestedLimit || INPUT_TOKEN_BUDGET));
   let result = messages.map(function(m) { return { role: m.role, content: String(m.content || "") }; });
   let shortened = false;
   let tokens = tokenCount(result);
   // Drop oldest conversation turns first, keeping the latest exchange intact.
-  while (tokens > INPUT_TOKEN_BUDGET && result.filter(function(m) { return m.role !== "system"; }).length > 2) {
+  while (tokens > budgetLimit && result.filter(function(m) { return m.role !== "system"; }).length > 2) {
     const firstConversation = result.findIndex(function(m) { return m.role !== "system"; });
     if (firstConversation < 0) break;
     result.splice(firstConversation, 1);
@@ -5979,33 +6089,33 @@ function trimMessages(messages) {
   }
   // Optional source blocks are reduced before the core instructions/current turn.
   const trimLabels = ["KNOWLEDGE LIBRARY", "FAST KNOWLEDGE FILE", "WIKIPEDIA SEARCH", "SMART SEARCH MEMORY", "LOCAL CHAT HISTORY", "PREVIOUS MEDIA MEMORY", "PERSONAL MEMORY", "DRIVE CONVERSATION MEMORY", "TRAINING KNOWLEDGE", "CURRENT ATTACHMENT EVIDENCE"];
-  for (let labelIndex = 0; labelIndex < trimLabels.length && tokens > INPUT_TOKEN_BUDGET; labelIndex++) {
+  for (let labelIndex = 0; labelIndex < trimLabels.length && tokens > budgetLimit; labelIndex++) {
     const index = result.findIndex(function(m) { return m.role === "system" && m.content.indexOf(trimLabels[labelIndex]) >= 0; });
     if (index < 0) continue;
-    while (tokens > INPUT_TOKEN_BUDGET && result[index].content.length > 1200) {
+    while (tokens > budgetLimit && result[index].content.length > 1200) {
       result[index].content = result[index].content.slice(0, Math.max(1200, Math.floor(result[index].content.length * 0.72))) + "\n[This source block was shortened to fit the local model's token window. The full source remains in its original archive.]";
       shortened = true;
       tokens = tokenCount(result);
     }
-    if (tokens > INPUT_TOKEN_BUDGET && result[index].content.length <= 1200) {
+    if (tokens > budgetLimit && result[index].content.length <= 1200) {
       result.splice(index, 1);
       shortened = true;
       tokens = tokenCount(result);
     }
   }
-  if (tokens > INPUT_TOKEN_BUDGET) {
+  if (tokens > budgetLimit) {
     // Last-resort trimming of oversized core instructions, while preserving
     // the latest conversation turn and making the reduction visible.
     const systemIndex = result.findIndex(function(m) { return m.role === "system"; });
     if (systemIndex >= 0) {
-      while (tokens > INPUT_TOKEN_BUDGET && result[systemIndex].content.length > 1000) {
+      while (tokens > budgetLimit && result[systemIndex].content.length > 1000) {
         result[systemIndex].content = result[systemIndex].content.slice(0, Math.max(1000, Math.floor(result[systemIndex].content.length * 0.8)));
         shortened = true;
         tokens = tokenCount(result);
       }
     }
   }
-  if (tokens > INPUT_TOKEN_BUDGET) throw new Error("The current message still exceeds this device's " + INPUT_TOKEN_BUDGET.toLocaleString() + "-token local context budget after safe context reduction. Choose a higher RAM setting or split the message into parts.");
+  if (tokens > budgetLimit) throw new Error("The current message still exceeds this device's " + budgetLimit.toLocaleString() + "-token local context budget after safe context reduction. Choose a higher RAM setting or split the message into parts.");
   return { messages: result, tokens: tokens, shortened: shortened };
 }
 
@@ -6023,12 +6133,32 @@ self.onmessage = async function(event) {
     }
     if (data.type === "generate") {
       if (!generator) await loadModel(id, { forceWasm: data.forceWasm === true });
-      INPUT_TOKEN_BUDGET = Math.max(1024, Math.min(12288, Number(data.inputTokenBudget || INPUT_TOKEN_BUDGET)));
-      const requestedOutputBudget = Math.max(64, Math.min(MAX_OUTPUT_TOKEN_BUDGET, Number(data.outputTokenBudget || OUTPUT_TOKEN_BUDGET)));
-      const prepared = trimMessages(data.messages || []);
       const modelConfig = generator && generator.model && generator.model.config ? generator.model.config : {};
       const modelContextLimit = Number(modelConfig.max_position_embeddings || modelConfig.n_positions || modelConfig.max_sequence_length || 32768);
-      const contextSafeOutput = Math.max(64, Math.min(MAX_OUTPUT_TOKEN_BUDGET, modelContextLimit - prepared.tokens - 64));
+      const requestedOutputBudget = Math.max(64, Number(data.outputTokenBudget || OUTPUT_TOKEN_BUDGET));
+      const outputReserve = Math.max(256, Math.min(4096, requestedOutputBudget));
+      const requestedInputBudget = Math.max(1024, Number(data.inputTokenBudget || INPUT_TOKEN_BUDGET));
+      const modelWindowInputLimit = Math.max(1024, modelContextLimit - outputReserve - 64);
+      const selectedModeInputGrant = Math.min(modelWindowInputLimit, Math.max(requestedInputBudget, Number(data.maxInputTokenBudget || modelWindowInputLimit)));
+      const maxInputBudget = modelWindowInputLimit; // Beyond the current grant, the worker can negotiate against unused output context.
+      const inputStep = Math.max(256, Number(data.inputNegotiationStepTokens || 512));
+      let effectiveInputBudget = Math.min(requestedInputBudget, maxInputBudget);
+      let prepared = null;
+      while (!prepared) {
+        try {
+          prepared = trimMessages(data.messages || [], effectiveInputBudget);
+        } catch (inputError) {
+          if (!/still exceeds this device's .*token local context budget/i.test(String(inputError && inputError.message || inputError)) || effectiveInputBudget >= maxInputBudget) throw inputError;
+          const previousBudget = effectiveInputBudget;
+          effectiveInputBudget = Math.min(maxInputBudget, effectiveInputBudget + inputStep);
+          const crossedModeGrant = previousBudget < selectedModeInputGrant && effectiveInputBudget >= selectedModeInputGrant;
+          send(id, "progress", { message: crossedModeGrant
+            ? "The prompt needs more context than the selected RAM mode initially granted. The processor is negotiating additional input space from the remaining model window. Current input allowance: " + effectiveInputBudget.toLocaleString() + " tokens."
+            : "The prompt needs more input context. Processor negotiation increased the available input budget from " + previousBudget.toLocaleString() + " to " + effectiveInputBudget.toLocaleString() + " tokens." });
+        }
+      }
+      INPUT_TOKEN_BUDGET = effectiveInputBudget;
+      const contextSafeOutput = Math.max(64, modelContextLimit - prepared.tokens - 64);
       OUTPUT_TOKEN_BUDGET = Math.min(requestedOutputBudget, contextSafeOutput);
       if (OUTPUT_TOKEN_BUDGET < requestedOutputBudget) {
         send(id, "progress", { message: "Adjusted this output block to " + OUTPUT_TOKEN_BUDGET.toLocaleString() + " tokens to stay inside the model's remaining context window." });
@@ -6074,6 +6204,8 @@ self.onmessage = async function(event) {
         outputTokens: outputTokens,
         budgetReached: budgetReached,
         outputTokenBudget: OUTPUT_TOKEN_BUDGET,
+        maxOutputAvailable: contextSafeOutput,
+        effectiveInputBudget: effectiveInputBudget,
         modelContextLimit: modelContextLimit
       });
       return;
@@ -6403,6 +6535,7 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
             const retryableLoadError = /failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|timed out|worker stopped unexpectedly|stopped reporting progress or generating text|worker was restarted after another request timed out/i.test(message);
             if (options.forceWasm === true || activeRequestStopRequested || !retryableLoadError) throw firstError;
             const retryNote = "Qwen loading encountered a temporary error. Rebuilding the worker and retrying once with CPU/WASM. " + message;
+            if (isSending && !activeRequestStopRequested) playRetrySound();
             if (onProgress) onProgress(retryNote);
             loadLocalModelBtn.textContent = "Retrying My AI load…";
             const failedWorker = localModelWorker;
@@ -6524,10 +6657,13 @@ async function runLocalModel(promptMessages, callbacks = {}) {
     const lastUser = [...(promptMessages || [])].reverse().find(message => message && message.role === "user");
     const taskText = String(callbacks.taskText || (lastUser && lastUser.content) || "");
     const budget = getEffectiveLocalContextBudget(taskText);
-    const inputTokenBudget = Number(callbacks.inputTokenBudget || budget.inputTokens);
-    const deviceCeiling = Math.min(getDeviceOutputTokenCeiling(), Number(callbacks.maxOutputTokenBudget || getDeviceOutputTokenCeiling()));
-    const firstBlock = Math.max(64, Math.min(deviceCeiling, Number(callbacks.outputTokenBudget || budget.outputTokens)));
-    const maxTotalTokens = Math.max(firstBlock, deviceCeiling);
+    const inputTokenBudget = Math.max(1024, Number(callbacks.inputTokenBudget || budget.inputTokens));
+    const maxInputTokenBudget = Math.max(inputTokenBudget, Math.min(budget.maxInputTokens, Number(callbacks.maxInputTokenBudget || budget.maxInputTokens)));
+    const inputNegotiationStepTokens = Math.max(256, Number(callbacks.inputNegotiationStepTokens || budget.inputNegotiationStepTokens));
+    const outputNegotiationStepTokens = Math.max(256, Number(callbacks.outputNegotiationStepTokens || budget.outputNegotiationStepTokens));
+    const negotiableMaxOutputTokens = Math.max(96, Math.min(budget.maxOutputTokens, Number(callbacks.maxOutputTokenBudget || budget.maxOutputTokens)));
+    const firstBlock = Math.max(64, Math.min(negotiableMaxOutputTokens, Number(callbacks.outputTokenBudget || budget.outputTokens)));
+    let negotiatedOutputGrant = negotiableMaxOutputTokens;
     let currentMessages = Array.isArray(promptMessages) ? promptMessages.slice() : [];
     let combinedReply = "";
     let totalOutputTokens = 0;
@@ -6545,7 +6681,9 @@ async function runLocalModel(promptMessages, callbacks = {}) {
             try {
                 result = await localWorkerCommand("generate", {
                     messages: currentMessages,
-                    inputTokenBudget: Math.max(1024, Math.min(12288, inputTokenBudget)),
+                    inputTokenBudget: inputTokenBudget,
+                    maxInputTokenBudget: maxInputTokenBudget,
+                    inputNegotiationStepTokens: inputNegotiationStepTokens,
                     outputTokenBudget: currentBlock
                 }, {
                     onProgress: callbacks.onProgress,
@@ -6561,6 +6699,7 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                 if (!isRetryableLocalWorkerFailure(error) || retryAttempt >= maxAutomaticRetries) throw error;
                 retryAttempt++;
                 const reason = String(error && error.message || error);
+                if (isSending && !activeRequestStopRequested) playRetrySound();
                 const retryInfo = {
                     attempt: retryAttempt,
                     maxAttempts: maxAutomaticRetries,
@@ -6583,23 +6722,30 @@ async function runLocalModel(promptMessages, callbacks = {}) {
             }
         }
         lastResult = result;
+        const actualModelContext = Number(result.modelContextLimit || budget.modelContextTokens || LOCAL_MODEL_CONTEXT_FALLBACK);
+        const actualInputTokens = Number(result.inputTokens || inputTokenBudget);
+        const actualContextOutputCapacity = Math.max(firstBlock, actualModelContext - actualInputTokens - 64);
+        if (continuationCount === 0) negotiatedOutputGrant = Math.max(firstBlock, Math.min(negotiableMaxOutputTokens, actualContextOutputCapacity));
         const blockReply = String(result.reply || streamedBlock || "");
         if (!blockReply.trim()) break;
         combinedReply += blockReply;
         const blockTokens = Number(result.outputTokens || Math.ceil(blockReply.length / 3.5));
         totalOutputTokens += blockTokens;
 
-        const canContinue = result.budgetReached === true && totalOutputTokens < maxTotalTokens && continuationCount < 16;
+        const canContinue = result.budgetReached === true;
         if (!canContinue) break;
 
         continuationCount++;
-        const remaining = maxTotalTokens - totalOutputTokens;
-        const nextBlock = Math.min(remaining, Math.max(256, Math.min(2048, currentBlock * 2)));
+        const growth = outputNegotiationStepTokens * (1 + continuationCount);
+        // The Processor's maxOutputTokens is the first negotiated grant, not a
+        // lifetime answer cap. Once reached, My AI requests another block.
+        if (totalOutputTokens >= negotiatedOutputGrant) negotiatedOutputGrant += growth;
+        const nextBlock = Math.max(outputNegotiationStepTokens, growth);
         if (callbacks.onBudgetExtension) {
             callbacks.onBudgetExtension({
                 usedTokens: totalOutputTokens,
                 nextBlockTokens: nextBlock,
-                maxTokens: maxTotalTokens,
+                maxTokens: negotiatedOutputGrant,
                 continuation: continuationCount
             });
         }
@@ -6618,9 +6764,13 @@ async function runLocalModel(promptMessages, callbacks = {}) {
         reply: combinedReply.trim(),
         outputTokens: totalOutputTokens,
         initialOutputTokenBudget: firstBlock,
-        maxOutputTokenBudget: maxTotalTokens,
+        maxOutputTokenBudget: negotiatedOutputGrant,
         continuationCount: continuationCount,
-        outputLimitReached: Boolean(lastResult && lastResult.budgetReached && (totalOutputTokens >= maxTotalTokens || continuationCount >= 16))
+        outputLimitReached: false,
+        negotiatedInputTokenBudget: inputTokenBudget,
+        maxNegotiableInputTokenBudget: maxInputTokenBudget,
+        maxNegotiableOutputTokenBudget: negotiatedOutputGrant,
+        ramNegotiationMode: budget.ramMode
     });
 }
 
@@ -7130,7 +7280,7 @@ async function handleSendOnce() {
         }).catch(error => console.warn("Could not queue instant-reply memory save:", error));
         recordRuntimeEvent("instant_social_reply", { queryLength: text.length, modelLoadSkipped: true, driveCallsSkipped: true, chatInitializationWaitSkipped: true, personalMemoryQueued: true }, false);
         incrementUsage();
-        playPingSound();
+        playSuccessSound();
         activeModelLabel.innerText = "Fast local reply · Qwen not needed for this turn";
         memoryStatus.innerText = "No Drive lookup needed";
         memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
@@ -7283,7 +7433,7 @@ async function handleSendOnce() {
             recordRuntimeEvent("instant_social_reply", { queryLength: text.length, modelLoadSkipped: true, driveCallsSkipped: true }, false);
             requestLocalChatTitle(activeChatId, selectedModel);
             incrementUsage();
-            playPingSound();
+            playSuccessSound();
             activeModelLabel.innerText = "Fast local reply · Qwen not needed for this turn";
             memoryStatus.innerText = "No Drive lookup needed";
             memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
@@ -7345,7 +7495,13 @@ async function handleSendOnce() {
                         heapLimitBytes: Number(deviceProfile.heapLimitBytes || 0),
                         heapUsedBytes: Number(deviceProfile.heapUsedBytes || 0),
                         inputTokens: Number(deviceBudget.inputTokens || 4096),
-                        maxOutputTokens: Number(deviceBudget.maxOutputTokens || 4096)
+                        maxInputTokens: Number(deviceBudget.maxInputTokens || 12288),
+                        availableOutputTokens: Number(deviceBudget.availableOutputTokens || deviceBudget.outputTokens || 4096),
+                        maxOutputTokens: Number(deviceBudget.maxOutputTokens || 4096),
+                        inputNegotiationStepTokens: Number(deviceBudget.inputNegotiationStepTokens || 512),
+                        outputNegotiationStepTokens: Number(deviceBudget.outputNegotiationStepTokens || 512),
+                        modelContextTokens: Number(deviceBudget.modelContextTokens || LOCAL_MODEL_CONTEXT_FALLBACK),
+                        ramMode: String(deviceBudget.ramMode || "Auto")
                     },
                     personalMode: personalMode,
                     smartSearchEnabled: smartMode,
@@ -7732,10 +7888,11 @@ async function handleSendOnce() {
             const allocationTaskText = codingWorkload ? "Implement code change: " + text : text;
             const localBudget = getEffectiveLocalContextBudget(allocationTaskText);
             const plannedBudget = processorPlan && processorPlan.tokenBudget ? processorPlan.tokenBudget : {};
-            const processorInputBudget = fastMode ? localBudget.inputTokens : Math.min(localBudget.inputTokens, Number(plannedBudget.inputTokens || localBudget.inputTokens));
-            const initialOutputAllocation = fastMode ? 512 : Math.min(localBudget.maxOutputTokens, Number(plannedBudget.initialOutputTokens || localBudget.outputTokens));
+            const processorInputBudget = fastMode ? localBudget.inputTokens : Math.min(localBudget.maxInputTokens, Math.max(1024, Number(plannedBudget.inputTokens || localBudget.inputTokens)));
+            const processorMaxInputBudget = fastMode ? processorInputBudget : Math.min(localBudget.maxInputTokens, Math.max(processorInputBudget, Number(plannedBudget.maxInputTokens || localBudget.maxInputTokens)));
+            const initialOutputAllocation = fastMode ? Math.min(512, localBudget.availableOutputTokens) : Math.min(localBudget.availableOutputTokens, Number(plannedBudget.initialOutputTokens || localBudget.outputTokens));
             const effectiveMaxOutputTokens = fastMode ? Math.min(1024, localBudget.maxOutputTokens) : Math.max(initialOutputAllocation, Math.min(localBudget.maxOutputTokens, Number(plannedBudget.maxOutputTokens || localBudget.maxOutputTokens)));
-            updateRequestProgress(codingWorkload ? "Generating requested code changes" : "Loading / running My AI", "Processor allocation: " + initialOutputAllocation.toLocaleString() + " output tokens initially; up to " + effectiveMaxOutputTokens.toLocaleString() + " tokens are available for this mode on this device. If generation reaches the initial boundary, the processor can request additional blocks. Input context: " + localBudget.inputTokens.toLocaleString() + " tokens. WebGPU is tried before CPU/WASM.");
+            updateRequestProgress(codingWorkload ? "Generating requested code changes" : "Loading / running My AI", "Processor allocation: " + initialOutputAllocation.toLocaleString() + " output tokens initially; " + localBudget.availableOutputTokens.toLocaleString() + " are available immediately and up to " + effectiveMaxOutputTokens.toLocaleString() + " are in the first negotiable grant. Input starts at " + processorInputBudget.toLocaleString() + " and can expand in " + localBudget.inputNegotiationStepTokens.toLocaleString() + "-token steps toward " + processorMaxInputBudget.toLocaleString() + ", then borrow unused output context if needed. RAM mode: " + localBudget.ramMode + ". More output blocks can be requested without a fixed total answer-token cap. WebGPU is tried before CPU/WASM.");
             let localResult;
             if (driveData.fastReply) {
                 // Very common answers (for example "hi" or a basic arithmetic expression)
@@ -7753,6 +7910,9 @@ async function handleSendOnce() {
                     taskText: allocationTaskText,
                     outputTokenBudget: initialOutputAllocation,
                     inputTokenBudget: processorInputBudget,
+                    maxInputTokenBudget: processorMaxInputBudget,
+                    inputNegotiationStepTokens: fastMode ? 256 : localBudget.inputNegotiationStepTokens,
+                    outputNegotiationStepTokens: fastMode ? 256 : localBudget.outputNegotiationStepTokens,
                     maxOutputTokenBudget: effectiveMaxOutputTokens,
                     onProgress: detail => updateRequestProgress("Loading My AI", detail),
                     onAccepted: () => markActiveRequestAccepted("My AI / Qwen"),
@@ -7762,7 +7922,7 @@ async function handleSendOnce() {
                         if (typeof requestProgress.resetStream === "function") requestProgress.resetStream("Restarting with a fresh worker and CPU/WASM. Incomplete text from this block was discarded; completed earlier blocks are retained.", info.preservedOutput || "");
                         recordRuntimeEvent("local_model_auto_retry", { attempt: info.attempt, maxAttempts: info.maxAttempts, reason: String(info.reason || "").slice(0, 500), forceWasm: true }, true);
                     },
-                    onBudgetExtension: info => updateRequestProgress("My AI reached its output allocation · requesting more tokens", "Generated approximately " + Number(info.usedTokens || 0).toLocaleString() + " tokens. The processor is granting another block of " + Number(info.nextBlockTokens || 0).toLocaleString() + "; device ceiling " + Number(info.maxTokens || 0).toLocaleString() + "."),
+                    onBudgetExtension: info => updateRequestProgress("My AI reached its output allocation · negotiating more tokens", "Generated approximately " + Number(info.usedTokens || 0).toLocaleString() + " tokens. Requesting another block of " + Number(info.nextBlockTokens || 0).toLocaleString() + "; the total allowance expands as needed rather than stopping at a fixed answer-token ceiling."),
                     onToken: piece => {
                         streamedReply += piece;
                         // Keep the live progress card visible while showing a small
@@ -7920,7 +8080,7 @@ async function handleSendOnce() {
                         : (data.memoryWarning || "Drive save was not confirmed.")));
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
             const outputBudgetLabel = data.localDevice && Number(data.initialOutputTokenBudget || 0) > 0
-                ? " Output used approximately " + Number(data.outputTokensUsed || 0).toLocaleString() + " token(s), from an initial allocation of " + Number(data.initialOutputTokenBudget || 0).toLocaleString() + " with a device ceiling of " + Number(data.maxOutputTokenBudget || 0).toLocaleString() + "; " + Number(data.outputContinuationCount || 0) + " additional block(s) requested." + (data.outputLimitReached ? " The device-safe output ceiling was reached; the answer may need a follow-up continuation." : "")
+                ? " Output used approximately " + Number(data.outputTokensUsed || 0).toLocaleString() + " token(s), starting with an initial allocation of " + Number(data.initialOutputTokenBudget || 0).toLocaleString() + "; " + Number(data.outputContinuationCount || 0) + " additional block(s) were negotiated. There is no fixed total answer-token cap; the model continues until it finishes, is stopped, or reaches a real runtime/context constraint."
                 : "";
             const handoffCoverage = (data.attachmentInfo || []).map(info => {
                 const parts = [];
@@ -7983,7 +8143,7 @@ async function handleSendOnce() {
         recordRuntimeEvent("message_completed", { model: selectedModel, responseCharacters: reply.length, memorySaved: data.memorySaved === true, spreadsheetLogged: data.logged === true, passiveSaveQueued: Boolean(passiveWorkTask), smartRoute: data.smartRoute && data.smartRoute.route || "unknown" }, true);
         requestLocalChatTitle(activeChatId, selectedModel);
         incrementUsage();
-        playPingSound();
+        playSuccessSound();
 
         const activeModel = data.activeModel || data.model || selectedModel;
         const activeName = getModelLabel(activeModel) + (data.localDevice ? " · " + String(data.localDevice).toUpperCase() : "");
@@ -7994,7 +8154,6 @@ async function handleSendOnce() {
             (data.skippedUnavailable || []).length > 0;
 
         if (data.usedFallback || hadFailures) {
-            playErrorSound();
             sendDeviceNotification("AI model fallback", "A model failed or was unavailable. AI Hub switched to " + activeName + ".", "ai-hub-model-fallback");
             const failedNames = getFailedNames(data);
             const failedText = failedNames.length ? failedNames.join(", ") : getModelLabel(selectedModel);
@@ -8144,7 +8303,7 @@ function updateTrainingDisplay(state) {
     // Notify only on a real transition from active training to ended.
     if (wasActive && !nowActive && state.status === "ended") {
         const completedText = "Drive research collection finished. " + (state.processedCount || 0) + " source note(s) were saved.";
-        playPingSound();
+        playSuccessSound();
         sendDeviceNotification("Drive research collection finished", completedText, "ai-hub-training-finished");
         showFailoverNotification("🧠 DRIVE RESEARCH COLLECTION FINISHED\n\n" + completedText, "warning");
     }
