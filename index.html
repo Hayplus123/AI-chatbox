@@ -140,8 +140,17 @@
             animation: aiSpin .8s linear infinite;
         }
         @keyframes aiSpin { to { transform: rotate(360deg); } }
-        .ai-progress-detail { color: #94a3b8; font-size: .75rem; margin-top: .25rem; }
+        .ai-progress-detail { color: #94a3b8; font-size: .75rem; margin-top: .25rem; line-height: 1.4; }
+        .ai-progress-live { display:flex; align-items:center; gap:.42rem; min-width:0; }
+        .ai-progress-dots { display:inline-flex; align-items:center; gap:.18rem; min-width:1.15rem; margin-left:.08rem; }
+        .ai-progress-dot { width:.24rem; height:.24rem; border-radius:9999px; background:#93c5fd; animation:aiDotBounce 1.05s ease-in-out infinite; opacity:.45; }
+        .ai-progress-dot:nth-child(2) { animation-delay:.15s; }
+        .ai-progress-dot:nth-child(3) { animation-delay:.30s; }
+        @keyframes aiDotBounce { 0%, 60%, 100% { transform:translateY(0); opacity:.38; } 30% { transform:translateY(-.22rem); opacity:1; } }
+        .ai-progress-meta { display:flex; flex-wrap:wrap; gap:.35rem .85rem; color:#94a3b8; font-size:.68rem; margin-top:.28rem; font-variant-numeric:tabular-nums; }
+        .ai-progress-meta span { white-space:nowrap; }
         .ai-progress-steps { display:flex; flex-direction:column; gap:.48rem; margin-top:.5rem; }
+        @media (prefers-reduced-motion: reduce) { .ai-progress-dot, .ai-progress-spinner, .ai-progress-step.active .ai-progress-step-mark { animation:none !important; } }
         .ai-progress-step { display:grid; grid-template-columns:1.1rem minmax(0,1fr); gap:.55rem; align-items:start; color:#94a3b8; font-size:.76rem; }
         .ai-progress-step.done { color:#86efac; }
         .ai-progress-step.active { color:#bfdbfe; }
@@ -3252,60 +3261,257 @@ async function findRelevantMediaMemory(query, excludedAttachmentIds = []) {
     return result.context;
 }
 
-function createAssistantProgressTracker(messageWrapper) {
+function formatProgressClock(seconds) {
+    const value = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (value < 60) return value + " sec";
+    const minutes = Math.floor(value / 60);
+    const remainder = value % 60;
+    return minutes + " min" + (remainder ? " " + remainder + " sec" : "");
+}
+
+function estimateAssistantWork(query, model, attachments, smartSearchEnabled, manualSearchEnabled) {
+    const source = String(query || "").toLowerCase().trim();
+    const likelyFastRequest = /^(hi|hello|hey|yo|good morning|good afternoon|good evening|thanks|thank you|bye)[.!?\s]*$/.test(source) || /^\s*[-+]?\d+(?:\s*[+*/%-]\s*[-+]?\d+)+\s*[=.?]?\s*$/.test(source);
+    if (likelyFastRequest && !(Array.isArray(attachments) && attachments.length)) return { min: 1, max: 6 };
+    const local = typeof isPersonalAI === "function" ? isPersonalAI(model) : true;
+    const ready = typeof localModelIsReady !== "undefined" && localModelIsReady === true;
+    let min = local ? (ready ? 8 : 35) : 5;
+    let max = local ? (ready ? 45 : 180) : 40;
+    const coding = /\b(code|coding|program|programming|html|javascript|typescript|css|python|apps script|script|debug|bug|function|api|website|web app)\b/.test(source);
+    const feature = /\b(add|build|create|implement|make|include|update|change|modify|rewrite)\b/.test(source) && /\b(feature|function|system|button|chat|messaging|login|upload|memory|search|notification|training|interface|ui)\b/.test(source);
+    const research = /\b(research|latest|current|news|compare|sources|deep dive|investigate)\b/.test(source);
+    if (coding) { min += 8; max += 35; }
+    if (feature) { min += 6; max += 35; }
+    if (research) { min += 5; max += 20; }
+    if (smartSearchEnabled) { min += 2; max += 14; }
+    if (manualSearchEnabled) { min += 4; max += 18; }
+    (Array.isArray(attachments) ? attachments : []).forEach(item => {
+        const kind = String(item && item.kind || "").toLowerCase();
+        const name = String(item && item.name || "").toLowerCase();
+        if (kind.includes("video") || /\.(mp4|mov|webm|mkv)$/.test(name)) { min += 15; max += 100; }
+        else if (kind.includes("audio") || /\.(mp3|wav|m4a|ogg|flac)$/.test(name)) { min += 8; max += 65; }
+        else if (kind.includes("image") || /\.(png|jpe?g|webp|gif|bmp)$/.test(name)) { min += 5; max += 35; }
+        else { min += 2; max += 16; }
+    });
+    return { min: Math.max(1, min), max: Math.max(min + 5, max) };
+}
+
+function getProgressTaskProfile(query, attachments) {
+    const source = String(query || "").toLowerCase();
+    const items = Array.isArray(attachments) ? attachments : [];
+    const codeFileAttached = items.some(item => /\.(html?|css|js|mjs|cjs|ts|tsx|jsx|py|gs|json|xml|java|cs|cpp|h|sql)$/i.test(String(item && item.name || "")));
+    const featureAction = /\b(add|build|create|implement|make|include|update|change|modify|rewrite)\b[\s\S]{0,110}\b(chat|messaging|login|sign.?in|account|authentication|upload|attachment|file|memory|search|notification|alert|training|dashboard|button|interface|settings|history)\b/.test(source);
+    const asksForChatFeature = /\b(add|build|create|implement|make|include|update|modify)\b[\s\S]{0,90}\b(chat|messaging)\b[\s\S]{0,50}\b(function|feature|system|support|option|button|interface)?\b/.test(source) || /\b(chat|messaging)\b[\s\S]{0,45}\b(function|feature|system)\b/.test(source);
+    const isCoding = featureAction || asksForChatFeature || /\b(code|coding|program|programming|html|javascript|typescript|css|python|apps script|script|debug|bug|website|web app|api)\b/.test(source);
+    let featureName = "requested feature";
+    if (/\b(chat|messaging)\b/.test(source)) featureName = "chat feature";
+    else if (/\b(login|sign.?in|account|authentication)\b/.test(source)) featureName = "login feature";
+    else if (/\b(upload|attachment|file)\b/.test(source)) featureName = "file-handling feature";
+    else if (/\b(memory|remember|history)\b/.test(source)) featureName = "memory feature";
+    else if (/\b(search|smart search)\b/.test(source)) featureName = "search feature";
+    else if (/\b(notification|alert)\b/.test(source)) featureName = "notification feature";
+    return {
+        kind: asksForChatFeature ? "chat-feature" : (featureAction ? "feature" : (isCoding ? "coding" : "general")),
+        featureName: featureName,
+        hasCodeFiles: codeFileAttached,
+        hasAttachments: items.length > 0
+    };
+}
+
+function createAssistantProgressTracker(messageWrapper, query = "", model = "", attachments = [], smartSearchEnabled = false, manualSearchEnabled = false) {
     const content = messageWrapper && messageWrapper.querySelector(".message-content");
     const steps = [];
+    const startedAt = Date.now();
+    const profile = getProgressTaskProfile(query, attachments);
+    let estimate = estimateAssistantWork(query, model, attachments, smartSearchEnabled, manualSearchEnabled);
+    let activeTitle = profile.kind === "chat-feature"
+        ? "Reviewing your chat-feature request"
+        : (profile.kind === "coding" ? "Reviewing your code request" : "Reviewing your request");
+    let activeDetail = profile.kind === "chat-feature"
+        ? "Mapping the requested chat flow, message handling and the parts of the project that may need changes."
+        : (profile.kind === "coding" ? "Identifying the affected code, expected behavior and project constraints." : "Preparing the steps needed to answer.");
+    let livePreview = "";
+    let timer = null;
+    let stopped = false;
+
+    function customizeTitle(title) {
+        const raw = String(title || "Working");
+        const normalized = raw.toLowerCase();
+        if (profile.kind === "chat-feature") {
+            if (/preparing attachments/i.test(raw)) return profile.hasCodeFiles ? "Checking your code attachments" : "Reviewing the attached project files";
+            if (/extracting attachment evidence|going through.*code/i.test(raw)) return profile.hasCodeFiles ? "Going through your code files" : "Reading the attached files";
+            if (/smart search|saved chat history|drive knowledge|previous media memory|saved conversations/i.test(raw)) return "Checking previous project context";
+            if (/preparing the ram|writing code|thinking on this device|preparing a code response|preparing the selected backup|preparing your request/i.test(raw)) return "Planning the chat feature";
+            if (/loading \/ running my ai|generating with my ai|sending to selected backup model/i.test(raw)) return "Generating the chat-function code";
+            if (/organizing learned knowledge/i.test(raw)) return "Organizing reusable coding knowledge";
+            if (/checking ai response|answer received/i.test(raw)) return "Reviewing the generated chat-function response";
+        }
+        if (profile.kind === "feature") {
+            if (/preparing attachments/i.test(raw)) return profile.hasCodeFiles ? "Checking your code attachments" : "Reviewing the attached project files";
+            if (/extracting attachment evidence/i.test(raw)) return profile.hasCodeFiles ? "Going through your code files" : "Reading the attached files";
+            if (/smart search|saved chat history|drive knowledge|previous media memory|saved conversations/i.test(raw)) return "Checking previous project context";
+            if (/preparing the ram|writing code|thinking on this device|preparing a code response|preparing the selected backup|preparing your request/i.test(raw)) return "Planning the " + profile.featureName;
+            if (/loading \/ running my ai|generating with my ai|sending to selected backup model/i.test(raw)) return "Generating the " + profile.featureName + " changes";
+            if (/organizing learned knowledge/i.test(raw)) return "Organizing reusable " + profile.featureName + " notes";
+            if (/checking ai response|answer received/i.test(raw)) return "Reviewing the " + profile.featureName + " changes";
+        }
+        if (profile.kind === "coding") {
+            if (/preparing attachments/i.test(raw)) return profile.hasCodeFiles ? "Checking your code attachments" : "Reviewing the supplied project files";
+            if (/extracting attachment evidence/i.test(raw)) return profile.hasCodeFiles ? "Going through your code files" : "Reading the supplied project files";
+            if (/smart search|saved chat history|drive knowledge|previous media memory|saved conversations/i.test(raw)) return "Checking previous project notes";
+            if (/preparing the ram|writing code|thinking on this device|preparing a code response|preparing the selected backup|preparing your request/i.test(raw)) return "Planning the code changes";
+            if (/loading \/ running my ai|generating with my ai|sending to selected backup model/i.test(raw)) return "Generating code";
+            if (/organizing learned knowledge/i.test(raw)) return "Organizing reusable coding knowledge";
+            if (/checking ai response|answer received/i.test(raw)) return "Reviewing the code response";
+        }
+        if (/smart search: checking|checking saved conversations/i.test(normalized)) return "Checking saved conversations";
+        if (/searching wikipedia|searching sources/i.test(normalized)) return "Searching the web";
+        if (/retrieving drive knowledge/i.test(normalized)) return "Searching saved knowledge";
+        if (/loading \/ running my ai|generating with my ai/i.test(normalized)) return "Generating your answer";
+        if (/sending to selected backup model/i.test(normalized)) return "Generating with the selected backup model";
+        return raw;
+    }
+
     function render() {
         if (!content) return;
+        const shouldFollowProgress = chatContainer && (chatContainer.scrollHeight - chatContainer.scrollTop - chatContainer.clientHeight < 140);
         content.replaceChildren();
-        const heading = document.createElement("div");
-        heading.className = "text-sm font-semibold text-blue-200 mb-1";
-        heading.textContent = "AI Hub processing";
-        content.appendChild(heading);
-        const list = document.createElement("div");
-        list.className = "ai-progress-steps";
-        steps.slice(-12).forEach(step => {
-            const row = document.createElement("div");
-            row.className = "ai-progress-step " + step.state;
-            const mark = document.createElement("span");
-            mark.className = "ai-progress-step-mark";
-            mark.textContent = step.state === "done" ? "✓" : step.state === "failed" ? "!" : "";
-            const text = document.createElement("div");
-            const title = document.createElement("div");
-            title.textContent = step.title;
-            text.appendChild(title);
-            if (step.detail) {
-                const detail = document.createElement("div");
-                detail.className = "ai-progress-step-detail";
-                detail.textContent = step.detail;
-                text.appendChild(detail);
+        const live = document.createElement("div");
+        live.className = "ai-progress-status";
+        const spinner = document.createElement("span");
+        spinner.className = "ai-progress-spinner";
+        const liveGroup = document.createElement("div");
+        liveGroup.className = "ai-progress-live";
+        const label = document.createElement("span");
+        label.textContent = activeTitle;
+        liveGroup.appendChild(label);
+        if (!stopped) {
+            const dots = document.createElement("span");
+            dots.className = "ai-progress-dots";
+            dots.setAttribute("aria-label", "working");
+            for (let i = 0; i < 3; i++) {
+                const dot = document.createElement("span");
+                dot.className = "ai-progress-dot";
+                dots.appendChild(dot);
             }
-            row.appendChild(mark);
-            row.appendChild(text);
-            list.appendChild(row);
-        });
-        content.appendChild(list);
-        chatContainer.scrollTop = chatContainer.scrollHeight;
+            liveGroup.appendChild(dots);
+        }
+        live.appendChild(stopped ? document.createTextNode("") : spinner);
+        live.appendChild(liveGroup);
+        content.appendChild(live);
+
+        if (activeDetail) {
+            const detailLine = document.createElement("div");
+            detailLine.className = "ai-progress-detail";
+            detailLine.textContent = activeDetail;
+            content.appendChild(detailLine);
+        }
+        const meta = document.createElement("div");
+        meta.className = "ai-progress-meta";
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        const elapsedLabel = document.createElement("span");
+        elapsedLabel.textContent = "Elapsed: " + formatProgressClock(elapsed);
+        meta.appendChild(elapsedLabel);
+        const estimateLabel = document.createElement("span");
+        if (stopped) {
+            estimateLabel.textContent = "Estimated total: " + formatProgressClock(estimate.min) + "–" + formatProgressClock(estimate.max);
+        } else if (elapsed > estimate.max) {
+            estimateLabel.textContent = "Taking longer than the initial estimate · still processing";
+        } else {
+            const remainingMin = Math.max(1, estimate.min - elapsed);
+            const remainingMax = Math.max(1, estimate.max - elapsed);
+            estimateLabel.textContent = "Est. remaining: " + formatProgressClock(remainingMin) + "–" + formatProgressClock(Math.max(remainingMin, remainingMax));
+        }
+        meta.appendChild(estimateLabel);
+        content.appendChild(meta);
+
+        const visibleSteps = steps.slice(-10);
+        if (visibleSteps.length) {
+            const list = document.createElement("div");
+            list.className = "ai-progress-steps";
+            visibleSteps.forEach(step => {
+                const row = document.createElement("div");
+                row.className = "ai-progress-step " + step.state;
+                const mark = document.createElement("span");
+                mark.className = "ai-progress-step-mark";
+                mark.textContent = step.state === "done" ? "✓" : step.state === "failed" ? "!" : "";
+                const text = document.createElement("div");
+                const title = document.createElement("div");
+                title.textContent = step.title;
+                text.appendChild(title);
+                if (step.detail) {
+                    const detail = document.createElement("div");
+                    detail.className = "ai-progress-step-detail";
+                    detail.textContent = step.detail;
+                    text.appendChild(detail);
+                }
+                row.appendChild(mark);
+                row.appendChild(text);
+                list.appendChild(row);
+            });
+            content.appendChild(list);
+        }
+        if (livePreview) {
+            const preview = document.createElement("div");
+            preview.className = "ai-progress-detail";
+            preview.textContent = "Latest generated text: " + livePreview;
+            content.appendChild(preview);
+        }
+        if (shouldFollowProgress) chatContainer.scrollTop = chatContainer.scrollHeight;
     }
+
+    function tick() {
+        if (!stopped) render();
+    }
+    steps.push({ title: activeTitle, detail: activeDetail, state: "active" });
+    render();
+    timer = setInterval(tick, 1000);
+
     return {
         update(title, detail = "") {
             if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].state = "done";
-            steps.push({ title: title, detail: detail, state: "active" });
+            activeTitle = customizeTitle(title);
+            activeDetail = String(detail || "");
+            steps.push({ title: activeTitle, detail: activeDetail, state: "active" });
+            livePreview = "";
+            if (/Fast Knowledge answered/i.test(String(title || ""))) estimate = { min: 1, max: 5 };
+            if (/Organizing learned knowledge/i.test(String(title || ""))) {
+                estimate = { min: estimate.min + 8, max: estimate.max + 45 };
+            }
             render();
         },
         detail(detail) {
-            if (!steps.length) return;
-            steps[steps.length - 1].detail = detail;
+            activeDetail = String(detail || "");
+            if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].detail = activeDetail;
+            render();
+        },
+        stream(text, tokenCount) {
+            activeTitle = customizeTitle("Generating with My AI");
+            livePreview = String(text || "").replace(/\s+/g, " ").slice(-180);
+            activeDetail = "Generating response · approximately " + Math.max(0, Number(tokenCount) || 0).toLocaleString() + " characters received so far.";
+            if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].detail = activeDetail;
+            render();
+        },
+        setEstimate(minSeconds, maxSeconds) {
+            estimate = { min: Math.max(1, Number(minSeconds) || 1), max: Math.max(Number(minSeconds) || 1, Number(maxSeconds) || 1) };
             render();
         },
         complete(title, detail = "") {
             if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].state = "done";
-            steps.push({ title: title, detail: detail, state: "done" });
+            activeTitle = String(title || "Complete");
+            activeDetail = String(detail || "");
+            steps.push({ title: activeTitle, detail: activeDetail, state: "done" });
+            stopped = true;
+            if (timer) clearInterval(timer);
             render();
         },
         fail(title, detail = "") {
             if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].state = "failed";
-            steps.push({ title: title, detail: detail, state: "failed" });
+            activeTitle = String(title || "Processing failed");
+            activeDetail = String(detail || "");
+            steps.push({ title: activeTitle, detail: activeDetail, state: "failed" });
+            stopped = true;
+            if (timer) clearInterval(timer);
             render();
         }
     };
@@ -5386,11 +5592,15 @@ async function handleSendOnce() {
     const smartMode = smartModeToggle.checked;
     const personalMode = isPersonalAI(selectedModel) ? personalModeSelect.value : "general";
     const loadingMessage = appendMessage("assistant", "Preparing your request...");
-    const mediaProgress = attachmentsToSend.length ? createAssistantProgressTracker(loadingMessage) : null;
-    const updateRequestProgress = (title, detail = "") => {
-        if (mediaProgress) mediaProgress.update(title, detail);
-        else setAssistantProgress(loadingMessage, title, detail);
-    };
+    const requestProgress = createAssistantProgressTracker(
+        loadingMessage,
+        text,
+        selectedModel,
+        attachmentsToSend,
+        smartMode,
+        manualSearchRequested
+    );
+    const updateRequestProgress = (title, detail = "") => requestProgress.update(title, detail);
     let clientMediaReports = {};
     let mediaMemoryContext = "";
     const deepResearchRequested = (deepWorkEnabled || isLikelyDeepResearchRequest(text)) && attachmentsToSend.length === 0;
@@ -5426,7 +5636,7 @@ async function handleSendOnce() {
         // Their original bytes remain in this browser IndexedDB; only documents/code use Drive.
         if (attachmentsToSend.length) {
             updateRequestProgress("Preparing attachments", "Checking which files need local image, audio or video decoding.");
-            const analysisResult = await analyzeQueuedMediaLocally(attachmentsToSend, mediaProgress || createAssistantProgressTracker(loadingMessage), text);
+            const analysisResult = await analyzeQueuedMediaLocally(attachmentsToSend, requestProgress, text);
             clientMediaReports = analysisResult.reports;
             mediaMemoryContext = analysisResult.mediaMemoryContext || "";
             recordRuntimeEvent("attachment_analysis_complete", { attachmentCount: attachmentsToSend.length, reportCount: Object.keys(clientMediaReports).length, mediaMemoryContextCharacters: mediaMemoryContext.length }, true);
@@ -5573,8 +5783,13 @@ async function handleSendOnce() {
                     onProgress: detail => updateRequestProgress("Loading My AI", detail),
                     onToken: piece => {
                         streamedReply += piece;
-                        const preview = streamedReply.length > 900 ? "…" + streamedReply.slice(-900) : streamedReply;
-                        setAssistantProgress(loadingMessage, "Generating with My AI", preview || "Generating the first tokens...");
+                        // Keep the live progress card visible while showing a small
+                        // tail of the text being generated. Throttle DOM updates.
+                        const now = Date.now();
+                        if (!window.__aiHubLastProgressPaint || now - window.__aiHubLastProgressPaint > 280 || piece.includes("\n")) {
+                            window.__aiHubLastProgressPaint = now;
+                            requestProgress.stream(streamedReply, streamedReply.length);
+                        }
                     }
                 });
             }
@@ -5647,7 +5862,7 @@ async function handleSendOnce() {
             recordRuntimeEvent("hosted_response", { model: selectedModel, smartRoute: data.smartRoute && data.smartRoute.route }, true);
         }
 
-        if (mediaProgress) mediaProgress.update("Checking AI response and save receipts", "The selected model returned a response. Checking Drive memory and spreadsheet save receipts.");
+        if (requestProgress) requestProgress.update("Checking AI response and save receipts", "The selected model returned a response. Checking Drive memory and spreadsheet save receipts.");
         if (data.modelStates) applyModelStates(data.modelStates);
         if (data.training) updateTrainingDisplay(data.training);
 
@@ -5664,7 +5879,7 @@ async function handleSendOnce() {
                 (isRealOutage
                     ? "The attempted endpoints reported temporary connection/service failures."
                     : "The selected model may still be online. This request may have been rejected because of input size, configuration, or another request-specific error.");
-            if (mediaProgress) mediaProgress.fail(isRealOutage ? "Model endpoints unavailable" : "Model rejected or failed this request", failureMessage);
+            if (requestProgress) requestProgress.fail(isRealOutage ? "Model endpoints unavailable" : "Model rejected or failed this request", failureMessage);
             else loadingMessage.remove();
             appendMessage("assistant", "⚠️ " + failureMessage);
             reportAppError(isRealOutage ? "Model endpoints unavailable" : "Model request failed", failureMessage, true);
@@ -5679,7 +5894,7 @@ async function handleSendOnce() {
         const reply = extractReply(data);
         clearPendingRequestDraft();
         const compactReply = createCompactFileReply(reply);
-        if (mediaProgress) {
+        if (requestProgress) {
             const savedLabel = data.memorySaved ? "Drive conversation memory saved." : (data.memoryWarning || "Drive conversation-memory save was not confirmed.");
             const reportLabel = Object.keys(clientMediaReports).length + " translated media report(s) were included in the AI request.";
             const handoffCoverage = (data.attachmentInfo || []).map(info => {
@@ -5697,7 +5912,7 @@ async function handleSendOnce() {
                 if (Number.isFinite(info.videoFrameRecordsAvailable)) parts.push("video frame records " + Number(info.videoFrameRecordsIncluded || 0) + "/" + info.videoFrameRecordsAvailable + " handed off");
                 return parts.length ? info.name + ": " + parts.join(", ") : "";
             }).filter(Boolean).join("; ");
-            mediaProgress.complete("Answer received and displayed", reportLabel + (handoffCoverage ? " Handoff coverage: " + handoffCoverage + "." : "") + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
+            requestProgress.complete("Answer received and displayed", reportLabel + (handoffCoverage ? " Handoff coverage: " + handoffCoverage + "." : "") + " " + savedLabel + (data.logged ? " Google Sheets log saved." : (data.loggingWarning || " Google Sheets logging was not confirmed.")));
         } else {
             loadingMessage.remove();
         }
@@ -5791,7 +6006,7 @@ async function handleSendOnce() {
         }
 
     } catch (error) {
-        if (mediaProgress) mediaProgress.fail("Processing stopped", error.message || "An unexpected error occurred.");
+        if (requestProgress) requestProgress.fail("Processing stopped", error.message || "An unexpected error occurred.");
         else loadingMessage.remove();
         recordRuntimeEvent("request_failed", { model: modelSelect.value, error: String(error && error.message || error) }, true);
         appendMessage("assistant", "⚠️ Connection error: " + error.message);
