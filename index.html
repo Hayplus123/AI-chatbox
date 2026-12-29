@@ -589,6 +589,9 @@ let chatDatabasePromise = null;
 let chatWriteQueue = Promise.resolve();
 let chatStorageReady = false;
 let chatInitializationPromise = null;
+// Instant greeting replies can finish before IndexedDB has loaded. Keep their
+// records here until initializeLocalChats() creates or restores the active chat.
+let pendingInstantChatMessages = [];
 const chatTitleRequests = new Set();
 const CHAT_DATABASE_NAME = "AIHubLocalChatDatabase";
 const CHAT_DATABASE_VERSION = 1;
@@ -6254,7 +6257,25 @@ async function handleSend() {
     sendInvocationLocked = true;
     try {
         await handleSendOnce();
+    } catch (error) {
+        // Catch failures that happen before handleSendOnce() reaches its normal
+        // request try/finally (for example, during the instant-reply/chat-queue path).
+        const reason = String(error && error.message || error || "Unexpected send-handler error.");
+        console.error("AI Hub send handler failed:", error);
+        try {
+            appendMessage("assistant", "⚠️ The message could not be sent because the chat handler encountered an error.\n\n" + reason);
+        } catch (displayError) {
+            console.error("Could not display the send-handler error:", displayError);
+        }
+        try { recordRuntimeEvent("send_handler_failed", { error: reason }, true); } catch (_) {}
+        try { setStatus("Send failed · retry available", "text-red-400"); } catch (_) {}
     } finally {
+        // Never leave the composer disabled after an unexpected early failure.
+        isSending = false;
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.innerText = "Send";
+        }
         sendInvocationLocked = false;
     }
 }
