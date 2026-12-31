@@ -1600,28 +1600,71 @@ function openLocalMediaDatabase() {
 
 // Large pixel/frame evidence is archived locally in bounded IndexedDB records.
 // It is never concatenated into one Apps Script request or one model prompt.
-const MEDIA_EVIDENCE_CHUNK_CHARS = 180000;
+const MEDIA_EVIDENCE_CHUNK_CHARS = 96000;
+const MEDIA_EVIDENCE_WRITE_BATCH_PARTS = 6;
 const MEDIA_EVIDENCE_ARCHIVE_TARGET_CHARS = 1000000000; // target only; browser quota is authoritative
 
-async function saveMediaEvidenceObjectInChunks(attachmentId, evidenceType, itemIndex, value) {
-    const db = await openLocalMediaDatabase();
-    const serialized = JSON.stringify(value);
-    const partCount = Math.max(1, Math.ceil(serialized.length / MEDIA_EVIDENCE_CHUNK_CHARS));
-    const records = [];
-    for (let part = 0; part < partCount; part++) {
-        const textPart = serialized.slice(part * MEDIA_EVIDENCE_CHUNK_CHARS, (part + 1) * MEDIA_EVIDENCE_CHUNK_CHARS);
-        records.push({
-            id: [attachmentId, evidenceType, String(itemIndex), String(part)].join(':'),
-            attachmentId: attachmentId,
-            evidenceType: evidenceType,
-            itemIndex: Number(itemIndex),
-            partIndex: part,
-            partCount: partCount,
-            text: textPart,
-            characterCount: textPart.length,
-            savedAt: Date.now()
-        });
+// Incremental JSON encoder. It traverses large arrays (such as per-row image
+// pixel maps) without creating one giant JSON string or an array of all chunks.
+function* iterateBoundedJsonChunks(rootValue, targetChars = MEDIA_EVIDENCE_CHUNK_CHARS) {
+    const stack = [{ kind: "value", value: rootValue }];
+    const active = new WeakSet();
+    let buffer = "";
+    const append = value => { buffer += String(value); };
+    while (stack.length) {
+        const frame = stack[stack.length - 1];
+        if (frame.kind === "value") {
+            stack.pop();
+            let value = frame.value;
+            if (value && typeof value.toJSON === "function") value = value.toJSON();
+            if (value === null || typeof value !== "object") {
+                const encoded = JSON.stringify(value === undefined ? null : value);
+                append(encoded === undefined ? "null" : encoded);
+            } else if (Array.isArray(value)) {
+                if (active.has(value)) throw new TypeError("Cannot archive circular media evidence.");
+                active.add(value);
+                append("[");
+                stack.push({ kind: "array", value: value, index: 0 });
+            } else {
+                if (active.has(value)) throw new TypeError("Cannot archive circular media evidence.");
+                active.add(value);
+                const keys = Object.keys(value).filter(key => value[key] !== undefined && typeof value[key] !== "function" && typeof value[key] !== "symbol");
+                append("{");
+                stack.push({ kind: "object", value: value, keys: keys, index: 0 });
+            }
+        } else if (frame.kind === "array") {
+            if (frame.index >= frame.value.length) {
+                append("]");
+                active.delete(frame.value);
+                stack.pop();
+            } else {
+                if (frame.index > 0) append(",");
+                const item = frame.value[frame.index++];
+                stack.push({ kind: "value", value: item });
+            }
+        } else if (frame.kind === "object") {
+            if (frame.index >= frame.keys.length) {
+                append("}");
+                active.delete(frame.value);
+                stack.pop();
+            } else {
+                if (frame.index > 0) append(",");
+                const key = frame.keys[frame.index++];
+                append(JSON.stringify(key));
+                append(":");
+                stack.push({ kind: "value", value: frame.value[key] });
+            }
+        }
+        if (buffer.length >= targetChars) {
+            yield buffer;
+            buffer = "";
+        }
     }
+    if (buffer.length) yield buffer;
+}
+
+async function writeMediaEvidenceChunkBatch(db, records) {
+    if (!records.length) return;
     await new Promise((resolve, reject) => {
         const tx = db.transaction("mediaEvidenceChunks", "readwrite");
         const store = tx.objectStore("mediaEvidenceChunks");
@@ -1630,10 +1673,75 @@ async function saveMediaEvidenceObjectInChunks(attachmentId, evidenceType, itemI
         tx.onerror = () => reject(tx.error || new Error("Could not save a media evidence chunk."));
         tx.onabort = () => reject(tx.error || new Error("Media evidence chunk save was cancelled."));
     });
+}
+
+async function deleteOneMediaEvidenceArchive(attachmentId, evidenceType, itemIndex) {
+    const db = await openLocalMediaDatabase();
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction("mediaEvidenceChunks", "readwrite");
+        const index = tx.objectStore("mediaEvidenceChunks").index("byAttachmentEvidence");
+        const request = index.openCursor(IDBKeyRange.only([attachmentId, evidenceType, Number(itemIndex)]));
+        request.onsuccess = event => {
+            const cursor = event.target.result;
+            if (cursor) { cursor.delete(); cursor.continue(); }
+        };
+        request.onerror = () => reject(request.error || new Error("Could not clean up an incomplete media evidence archive."));
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Could not clean up an incomplete media evidence archive."));
+        tx.onabort = () => reject(tx.error || new Error("Media evidence cleanup was cancelled."));
+    });
+}
+
+async function saveMediaEvidenceObjectInChunks(attachmentId, evidenceType, itemIndex, value) {
+    const db = await openLocalMediaDatabase();
+    // First pass counts the chunks. Only one bounded string chunk exists at a time.
+    let partCount = 0;
+    let characterCount = 0;
+    for (const textPart of iterateBoundedJsonChunks(value)) {
+        partCount++;
+        characterCount += textPart.length;
+        if (partCount % 24 === 0) await mediaYield();
+    }
+    partCount = Math.max(1, partCount);
+
+    // Second pass writes a small batch at a time. This avoids holding the whole
+    // serialized pixel map and every IndexedDB record in RAM simultaneously.
+    let part = 0;
+    let batch = [];
+    try {
+        for (const textPart of iterateBoundedJsonChunks(value)) {
+            batch.push({
+                id: [attachmentId, evidenceType, String(itemIndex), String(part)].join(':'),
+                attachmentId: attachmentId,
+                evidenceType: evidenceType,
+                itemIndex: Number(itemIndex),
+                partIndex: part,
+                partCount: partCount,
+                text: textPart,
+                characterCount: textPart.length,
+                savedAt: Date.now()
+            });
+            part++;
+            if (batch.length >= MEDIA_EVIDENCE_WRITE_BATCH_PARTS) {
+                await writeMediaEvidenceChunkBatch(db, batch);
+                batch = [];
+                await mediaYield();
+            }
+        }
+        if (batch.length) await writeMediaEvidenceChunkBatch(db, batch);
+        if (part !== partCount) throw new Error("Media evidence archive verification failed: expected " + partCount + " chunks but wrote " + part + ".");
+    } catch (error) {
+        try { await deleteOneMediaEvidenceArchive(attachmentId, evidenceType, itemIndex); } catch (cleanupError) { console.warn("Could not remove incomplete media evidence chunks:", cleanupError); }
+        const message = String(error && error.message || error);
+        if (/array buffer allocation failed|out of memory|quota|transaction.*abort/i.test(message)) {
+            throw new Error("The browser ran out of memory or local storage while archiving this media evidence. The original file remains in IndexedDB; the full evidence archive was not marked complete. Reduce media quality or free browser storage, then retry. Details: " + message);
+        }
+        throw error;
+    }
     return {
         evidenceType: evidenceType,
         itemIndex: Number(itemIndex),
-        characterCount: serialized.length,
+        characterCount: characterCount,
         chunkCharacters: MEDIA_EVIDENCE_CHUNK_CHARS,
         chunkParts: partCount,
         storage: "IndexedDB on this device",
@@ -2704,7 +2812,7 @@ async function analyzeImageCanvas(canvas, onProgress = () => {}, options = {}) {
     };
 }
 
-async function analyzeImageFileLocally(file, onProgress, mediaProfile = {}) {
+async function analyzeImageFileLocallyOnce(file, onProgress, mediaProfile = {}) {
     const startedAt = performance.now();
     const maxDimension = clampNumber(Number(mediaProfile.imageMaxDimension || 1536), 640, 3072);
     const maxPixels = clampNumber(Number(mediaProfile.imageMaxPixels || 2400000), 400000, 6500000);
@@ -2758,6 +2866,10 @@ async function analyzeImageFileLocally(file, onProgress, mediaProfile = {}) {
             "Measured processing time: " + ((performance.now() - startedAt) / 1000).toFixed(2) + " seconds.",
             "The core image result is the coordinate-connected colour map. No object-recognition model is required for this stage. Text detection is separate and only runs when the browser exposes an on-device TextDetector."
         ];
+        // The numeric measurements and encoded pixel rows are independent of the
+        // canvas. Release its backing store before archiving large evidence.
+        try { canvas.width = 1; canvas.height = 1; } catch (_) {}
+        await mediaYield();
         return {
             kind: "image",
             processor: "Browser LocalVisionEngine (full pixel decode + 4-connected RGB colour-region segmentation + HEX colour translator)",
@@ -2793,6 +2905,35 @@ async function analyzeImageFileLocally(file, onProgress, mediaProfile = {}) {
     } finally {
         if (decoded && typeof decoded.close === "function") decoded.close();
     }
+}
+
+
+async function analyzeImageFileLocally(file, onProgress, mediaProfile = {}) {
+    const attempts = [
+        Object.assign({}, mediaProfile),
+        Object.assign({}, mediaProfile, { level: "economy-recovery", imageMaxDimension: Math.min(1024, Number(mediaProfile.imageMaxDimension || 1024)), imageMaxPixels: Math.min(900000, Number(mediaProfile.imageMaxPixels || 900000)) }),
+        Object.assign({}, mediaProfile, { level: "minimum-memory-recovery", imageMaxDimension: 640, imageMaxPixels: 400000 })
+    ];
+    let lastError = null;
+    for (let index = 0; index < attempts.length; index++) {
+        try {
+            if (index > 0) {
+                onProgress("Image processing ran low on memory. Retrying the same original image at a smaller analysis resolution (recovery " + index + "/2). The original file is unchanged.");
+                await mediaYield();
+            }
+            const result = await analyzeImageFileLocallyOnce(file, onProgress, attempts[index]);
+            if (index > 0) {
+                result.metadata = result.metadata || {};
+                result.metadata.memoryRecovery = "The analysis was automatically downscaled after browser memory pressure.";
+                result.summary += "\nMemory recovery: browser allocation pressure required a reduced analysis resolution. The original full-resolution file remains stored locally.";
+            }
+            return result;
+        } catch (error) {
+            lastError = error;
+            if (!/array buffer allocation failed|out of memory|oom|cannot allocate|memory access out of bounds|allocation failed/i.test(String(error && error.message || error)) || index === attempts.length - 1) break;
+        }
+    }
+    throw new Error("Image analysis could not fit the available browser memory, even after two lower-resolution retries. The original image remains stored locally and was not deleted. " + String(lastError && lastError.message || lastError));
 }
 
 function fftMagnitudes(input) {
@@ -3251,12 +3392,12 @@ async function analyzeAudioBufferLocally(audioBuffer, onProgress, mediaProfile =
     };
 }
 
-async function analyzeAudioFileLocally(file, onProgress, mediaProfile = {}, userQuestion = "") {
+async function analyzeAudioFileLocallyOnce(file, onProgress, mediaProfile = {}, userQuestion = "") {
     const startedAt = performance.now();
     onProgress("Reading audio with the " + String(mediaProfile.level || "balanced") + " device-matched quality profile...");
     const context = getMediaAnalysisAudioContext(mediaProfile.audioSampleRate || 22050);
     const arrayBuffer = await file.arrayBuffer();
-    const decoded = await context.decodeAudioData(arrayBuffer.slice(0));
+    const decoded = await context.decodeAudioData(arrayBuffer);
     onProgress("STEP 1/4 — IDENTIFY: decoded audio is " + decoded.duration.toFixed(2) + " seconds, " + decoded.sampleRate + " Hz, " + decoded.numberOfChannels + " channel(s), " + decoded.length.toLocaleString() + " sample frames.");
     onProgress("STEP 2/4 — PROCESS: beginning RAM-bounded PCM sampling and adaptive FFT analysis...");
     const analysis = await analyzeAudioBufferLocally(decoded, onProgress, mediaProfile);
@@ -3297,6 +3438,30 @@ async function analyzeAudioFileLocally(file, onProgress, mediaProfile = {}, user
     analysis.metadata.qualityProfile = String(mediaProfile.level || "balanced");
     analysis.metadata.analysisSampleRate = decoded.sampleRate;
     return analysis;
+}
+
+
+async function analyzeAudioFileLocally(file, onProgress, mediaProfile = {}, userQuestion = "") {
+    try {
+        return await analyzeAudioFileLocallyOnce(file, onProgress, mediaProfile, userQuestion);
+    } catch (firstError) {
+        const message = String(firstError && firstError.message || firstError);
+        if (!/array buffer allocation failed|out of memory|oom|cannot allocate|memory access out of bounds|allocation failed/i.test(message)) throw firstError;
+        onProgress("Audio decoding or analysis hit browser memory pressure. Retrying from the original file at 16 kHz with fewer analysis windows; the original audio remains unchanged.");
+        await mediaYield();
+        const recoveryProfile = Object.assign({}, mediaProfile, {
+            level: "economy-recovery",
+            audioSampleRate: 16000,
+            maxPcmScanSamples: Math.min(1000000, Number(mediaProfile.maxPcmScanSamples || 1000000)),
+            maxAnalysisWindows: Math.min(900, Number(mediaProfile.maxAnalysisWindows || 900)),
+            transcriptionChunkSeconds: 15
+        });
+        try {
+            return await analyzeAudioFileLocallyOnce(file, onProgress, recoveryProfile, userQuestion);
+        } catch (retryError) {
+            throw new Error("Audio analysis ran out of browser memory, including after a lower-memory retry at 16 kHz. The original audio remains stored locally. Try a shorter audio file or close other heavy tabs. First attempt: " + message + " Recovery attempt: " + String(retryError && retryError.message || retryError));
+        }
+    }
 }
 
 function waitForMediaEvent(element, eventName, timeoutMs = 12000) {
@@ -3409,7 +3574,8 @@ async function analyzeVideoAudioTrack(video, onProgress, mediaProfile = {}, user
             const capturedBlob = new Blob(recordedChunks, { type: recorder.mimeType || "audio/webm" });
             if (capturedBlob.size) {
                 onProgress("Decoding the locally captured video audio track for transcription...");
-                const decodedAudio = await context.decodeAudioData((await capturedBlob.arrayBuffer()).slice(0));
+                const capturedAudioBytes = await capturedBlob.arrayBuffer();
+                const decodedAudio = await context.decodeAudioData(capturedAudioBytes);
                 onProgress("Running the RAM-bounded LocalAudioEngine on the MP4 audio track...");
                 try { acoustic = await analyzeAudioBufferLocally(decodedAudio, onProgress, mediaProfile); }
                 catch (error) { acoustic = { measurements: {}, timeline: [], summary: "Local MP4 audio DSP failed: " + (error.message || String(error)) }; }
@@ -6341,6 +6507,8 @@ self.onmessage = async function(event) {
       let output = null;
       let generationAttempt = 0;
       const maxInWorkerGenerationRetries = 1;
+      let memoryRecoveryAttempt = 0;
+      const maxMemoryRecoveryAttempts = 2;
       while (!output) {
         streamed = "";
         const streamer = new TextStreamer(generator.tokenizer, {
@@ -6366,14 +6534,40 @@ self.onmessage = async function(event) {
           const isMemoryFailure = /out of memory|oom|allocation failed|memory access out of bounds|cannot allocate/i.test(generationMessage);
           const isLostWebGPU = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(generationMessage);
           const isContextFailure = /context length|maximum sequence|too many tokens|position embedding|input too long/i.test(generationMessage);
+          if (isMemoryFailure && memoryRecoveryAttempt < maxMemoryRecoveryAttempts) {
+            memoryRecoveryAttempt++;
+            const previousInputBudget = effectiveInputBudget;
+            const previousOutputBudget = OUTPUT_TOKEN_BUDGET;
+            const reducedInputBudget = Math.max(1024, Math.floor(effectiveInputBudget * 0.55));
+            const reducedOutputBudget = Math.max(128, Math.floor(OUTPUT_TOKEN_BUDGET * 0.5));
+            if (reducedInputBudget >= previousInputBudget && reducedOutputBudget >= previousOutputBudget) throw generationError;
+            try {
+              prepared = trimMessages(data.messages || [], reducedInputBudget);
+            } catch (trimError) {
+              throw new Error("The browser could not allocate enough memory for the current prompt. The model stayed loaded, but the prompt could not be reduced safely. " + String(trimError && trimError.message || trimError));
+            }
+            effectiveInputBudget = reducedInputBudget;
+            OUTPUT_TOKEN_BUDGET = Math.min(reducedOutputBudget, Math.max(128, modelContextLimit - prepared.tokens - 64));
+            send(id, "retry", {
+              attempt: memoryRecoveryAttempt,
+              maxAttempts: maxMemoryRecoveryAttempts,
+              modelReused: true,
+              memoryRecovery: true,
+              reason: generationMessage,
+              detail: "Browser memory allocation failed. Keeping Qwen loaded and retrying with a smaller prompt context (" + previousInputBudget.toLocaleString() + " → " + effectiveInputBudget.toLocaleString() + ") and output block (" + previousOutputBudget.toLocaleString() + " → " + OUTPUT_TOKEN_BUDGET.toLocaleString() + "). No model reload or weight download is being performed."
+            });
+            await new Promise(resolve => setTimeout(resolve, 700));
+            continue;
+          }
           if (generationAttempt >= maxInWorkerGenerationRetries || isMemoryFailure || isLostWebGPU || isContextFailure) {
-            // On a genuine WebGPU device loss, drop only the broken pipeline
-            // reference. The same worker can then load the CPU/WASM pipeline.
+            // A genuinely lost WebGPU device invalidates that backend; ordinary
+            // allocation pressure is handled above without unloading the model.
             if (isLostWebGPU) {
               generator = null;
               actualDevice = "";
-              send(id, "progress", { message: "The WebGPU device was lost. The loaded GPU pipeline has been released; the recovery path will use CPU/WASM." });
+              send(id, "progress", { message: "The WebGPU device was lost. The broken GPU pipeline must be rebuilt using CPU/WASM; ordinary memory retries do not reload Qwen." });
             }
+            if (isMemoryFailure) throw new Error("ArrayBuffer/tensor allocation still failed after two smaller-context attempts. Qwen was not intentionally reloaded. The browser may not have enough free memory for this request; close other heavy tabs, lower the RAM mode, or reduce attached media. Original prompt and files are preserved. Details: " + generationMessage);
             throw generationError;
           }
           generationAttempt++;
@@ -8502,8 +8696,12 @@ async function handleSendOnce() {
             return;
         }
         const rootReason = String(error && error.message || error || "An unexpected error occurred.");
+        const memoryAllocationFailure = /array buffer allocation failed|out of memory|oom|cannot allocate|memory access out of bounds|allocation failed/i.test(rootReason);
+        const memoryGuidance = memoryAllocationFailure
+            ? "\n\nMEMORY RECOVERY: The browser could not reserve a large contiguous memory buffer. This can happen when Qwen's prompt/KV cache, image pixel arrays, decoded audio, or another browser tab uses too much memory at the same time. AI Hub now reduces model context and retries image/audio processing at lower quality where it can do so safely. The original attached files remain stored locally. If the request still fails, choose a lower RAM mode, remove unnecessary attachments, or close other memory-heavy tabs."
+            : "";
         const fallbackReasons = String(smartSearchWarning || "").trim();
-        const completeFailure = rootReason + (fallbackReasons ? "\n\nSearch/retrieval attempts and warnings:\n" + fallbackReasons : "");
+        const completeFailure = rootReason + memoryGuidance + (fallbackReasons ? "\n\nSearch/retrieval attempts and warnings:\n" + fallbackReasons : "");
         if (fastMode && rootReason.includes("FAST_REPLY_INSUFFICIENT")) {
             showFailoverNotification("Fast Reply could not find enough information. No deeper search was run. Turn Fast Reply off for the full Smart Search workflow.", "warning");
         }
