@@ -6816,6 +6816,72 @@ function setAssistantProgress(messageWrapper, title, detail = "") {
 }
 
 
+function inspectDegenerateAIOutput(value) {
+    const raw = String(value || "");
+    if (raw.length < 220) return "";
+    const tail = raw.slice(-10000);
+    const tokens = (tail.match(/[A-Za-z0-9]+/g) || []).map(token => token.toLowerCase());
+    if (tokens.length >= 50) {
+        const recent = tokens.slice(-180);
+        const counts = new Map();
+        let shortCount = 0;
+        for (const token of recent) {
+            counts.set(token, (counts.get(token) || 0) + 1);
+            if (token.length <= 2) shortCount++;
+        }
+        const uniqueRatio = counts.size / recent.length;
+        const shortRatio = shortCount / recent.length;
+        const topRatio = Math.max(...counts.values()) / recent.length;
+        if (recent.length >= 60 && shortRatio >= 0.58 && uniqueRatio <= 0.40) return "low-diversity single-letter/short-token stream";
+        if (recent.length >= 55 && uniqueRatio <= 0.20 && topRatio >= 0.18) return "repeated word/token stream";
+        for (let period = 1; period <= 8; period++) {
+            let repeats = 0;
+            let end = recent.length;
+            while (end - period * 2 >= 0) {
+                let same = true;
+                for (let j = 1; j <= period; j++) {
+                    if (recent[end - j] !== recent[end - period - j]) { same = false; break; }
+                }
+                if (!same) break;
+                repeats++;
+                end -= period;
+            }
+            if (repeats >= 10 && period * repeats >= 24) return "repeating token cycle";
+        }
+    }
+    const letters = tail.replace(/[^A-Za-z]/g, "").toLowerCase();
+    if (letters.length >= 240) {
+        const freq = new Map();
+        for (const ch of letters) freq.set(ch, (freq.get(ch) || 0) + 1);
+        const ordered = Array.from(freq.values()).sort((a, b) => b - a);
+        const topFourShare = ordered.slice(0, 4).reduce((sum, n) => sum + n, 0) / letters.length;
+        let entropy = 0;
+        for (const n of ordered) { const q = n / letters.length; entropy -= q * Math.log2(q); }
+        if (topFourShare >= 0.78 && entropy <= 3.0) return "very low-diversity letter stream";
+        const sample = letters.slice(-500);
+        for (let period = 1; period <= 20; period++) {
+            if (sample.length < period * 12) continue;
+            let matches = 0;
+            const total = sample.length - period;
+            for (let i = period; i < sample.length; i++) if (sample[i] === sample[i - period]) matches++;
+            if (total >= 220 && matches / total >= 0.87) return "periodic character sequence";
+        }
+    }
+    return "";
+}
+
+function assertUsableAIOutput(value, sourceLabel) {
+    const text = String(value || "");
+    const reason = inspectDegenerateAIOutput(text);
+    if (reason) {
+        const error = new Error((sourceLabel || "The selected AI") + " produced malformed repetitive output (" + reason + "). AI Hub discarded it before saving or displaying it. One clean retry will be attempted where supported.");
+        error.code = "AI_RESPONSE_DEGENERATE";
+        error.degeneration = reason;
+        throw error;
+    }
+    return text;
+}
+
 function extractReply(data) {
     if (data.error) {
         throw new Error(typeof data.error === "string"
@@ -6825,11 +6891,36 @@ function extractReply(data) {
 
     if (data.choices && data.choices[0] && data.choices[0].message) {
         const content = data.choices[0].message.content;
-        if (typeof content === "string") return content;
-        if (Array.isArray(content)) return content.map(part => part.text || "").join("");
+        if (typeof content === "string") return assertUsableAIOutput(content, String(data.model || "Hosted model"));
+        if (Array.isArray(content)) return assertUsableAIOutput(content.map(part => part.text || "").join(""), String(data.model || "Hosted model"));
     }
 
     throw new Error("Unexpected AI response format.");
+}
+
+async function requestValidatedHostedChat(payload, options = {}) {
+    let result = await apiRequest(payload, options);
+    try {
+        extractReply(result);
+        return result;
+    } catch (error) {
+        if (!error || error.code !== "AI_RESPONSE_DEGENERATE") throw error;
+        if (activeRequestStopRequested) throw error;
+        const retryMessages = Array.isArray(payload.messages) ? payload.messages.slice() : [];
+        const qualityInstruction = {
+            role: "system",
+            content: "OUTPUT QUALITY RECOVERY: Your previous generation was repetitive or malformed. Produce a coherent, useful answer in normal readable language. Do not repeat words, phrases, symbols, letters, or token patterns. Do not output random letter sequences. If the request cannot be answered, explain briefly."
+        };
+        let instructionIndex = 0;
+        while (instructionIndex < retryMessages.length && retryMessages[instructionIndex] && retryMessages[instructionIndex].role === "system") instructionIndex++;
+        retryMessages.splice(instructionIndex, 0, qualityInstruction);
+        const retryPayload = Object.assign({}, payload, { messages: retryMessages, qualityRetry: true });
+        if (typeof options.onRetry === "function") options.onRetry({ attempt: 1, maxAttempts: 1, reason: "Malformed repetitive output was rejected", qualityRetry: true });
+        if (isSending && !activeRequestStopRequested) playRetrySound();
+        result = await apiRequest(retryPayload, Object.assign({}, options, { retry: false }));
+        extractReply(result);
+        return result;
+    }
 }
 
 function getFailedNames(data) {
@@ -7037,34 +7128,70 @@ self.addEventListener("unhandledrejection", function(event) {
   send(lastWorkerCommandId, "fatal", { message: "Unhandled promise rejection inside the local model worker: " + String(reason && (reason.stack || reason.message) || reason || "unknown rejection") });
 });
 
-// Small local models can occasionally enter a degenerate token loop. Detect
-// obvious repeated strings/word sequences early so we do not display thousands
-// of characters of nonsense or waste the entire output allocation.
+// Small local models can enter degenerate token loops. This detector includes
+// one-letter tokens and punctuation-separated streams (for example, "F.F.S.S.")
+// as well as repeated words and periodic character sequences.
 function detectDegenerateRepetition(text) {
-  const tail = String(text || "").slice(-5000);
-  if (!tail) return "";
-  if (/(.{2,14})\1{7,}/i.test(tail)) return "repeated character/token sequence";
-  const words = tail.match(/[A-Za-z0-9_'-]{2,24}/g) || [];
-  if (words.length >= 24) {
-    const lower = words.map(word => word.toLowerCase());
-    for (let n = 1; n <= 4; n++) {
-      let run = 1;
-      for (let i = 0; i + n * 2 <= lower.length; i++) {
-        let same = true;
-        for (let j = 0; j < n; j++) {
-          if (lower[i + j] !== lower[i + n + j]) { same = false; break; }
-        }
-        if (same) {
-          run++;
-          if (run >= 7) return "repeated word sequence";
-        } else {
-          run = 1;
-        }
-      }
+  const raw = String(text || "");
+  if (raw.length < 220) return "";
+  const tail = raw.slice(-10000);
+  if (/(.{1,18})\1{9,}/i.test(tail)) return "repeated character/token sequence";
+
+  const tokens = (tail.match(/[A-Za-z0-9]+/g) || []).map(token => token.toLowerCase());
+  if (tokens.length >= 50) {
+    const recent = tokens.slice(-180);
+    const counts = new Map();
+    let shortCount = 0;
+    for (const token of recent) {
+      counts.set(token, (counts.get(token) || 0) + 1);
+      if (token.length <= 2) shortCount++;
     }
-    const recent = lower.slice(-80);
-    const uniqueRatio = new Set(recent).size / Math.max(1, recent.length);
-    if (recent.length >= 48 && uniqueRatio < 0.12) return "very low-diversity token stream";
+    const uniqueRatio = counts.size / recent.length;
+    const shortRatio = shortCount / recent.length;
+    const topRatio = Math.max(...counts.values()) / recent.length;
+    // Long streams dominated by isolated letters and tiny fragments are rarely
+    // coherent prose; this catches punctuation-separated F/T/S/Y/Z degeneration.
+    if (recent.length >= 60 && shortRatio >= 0.58 && uniqueRatio <= 0.40) {
+      return "low-diversity single-letter/short-token stream";
+    }
+    if (recent.length >= 55 && uniqueRatio <= 0.20 && topRatio >= 0.18) {
+      return "repeated word/token stream";
+    }
+    // Detect a repeated n-gram at the end of the stream, including 1-token cycles.
+    for (let period = 1; period <= 8; period++) {
+      let repeats = 0;
+      let end = recent.length;
+      while (end - period * 2 >= 0) {
+        let same = true;
+        for (let j = 1; j <= period; j++) {
+          if (recent[end - j] !== recent[end - period - j]) { same = false; break; }
+        }
+        if (!same) break;
+        repeats++;
+        end -= period;
+      }
+      if (repeats >= 10 && period * repeats >= 24) return "repeating token cycle";
+    }
+  }
+
+  const letters = tail.replace(/[^A-Za-z]/g, "").toLowerCase();
+  if (letters.length >= 240) {
+    const freq = new Map();
+    for (const ch of letters) freq.set(ch, (freq.get(ch) || 0) + 1);
+    const ordered = Array.from(freq.values()).sort((a, b) => b - a);
+    const topFourShare = ordered.slice(0, 4).reduce((sum, n) => sum + n, 0) / letters.length;
+    let entropy = 0;
+    for (const n of ordered) { const q = n / letters.length; entropy -= q * Math.log2(q); }
+    if (topFourShare >= 0.78 && entropy <= 3.0) return "very low-diversity letter stream";
+
+    const sample = letters.slice(-500);
+    for (let period = 1; period <= 20; period++) {
+      if (sample.length < period * 12) continue;
+      let matches = 0;
+      const total = sample.length - period;
+      for (let i = period; i < sample.length; i++) if (sample[i] === sample[i - period]) matches++;
+      if (total >= 220 && matches / total >= 0.87) return "periodic character sequence";
+    }
   }
   return "";
 }
@@ -8461,8 +8588,9 @@ async function runLocalModel(promptMessages, callbacks = {}) {
         ];
     }
 
+    const validatedCombinedReply = assertUsableAIOutput(combinedReply.trim(), "My AI / Qwen");
     return Object.assign({}, lastResult || {}, {
-        reply: combinedReply.trim(),
+        reply: validatedCombinedReply,
         outputTokens: totalOutputTokens,
         initialOutputTokenBudget: firstBlock,
         maxOutputTokenBudget: negotiatedOutputGrant,
@@ -10108,7 +10236,7 @@ async function handleSendOnce() {
                     }
                 }
             }
-            const replyText = String(localResult.reply || streamedReply || "").trim();
+            const replyText = assertUsableAIOutput(String(localResult.reply || streamedReply || "").trim(), "My AI / Qwen");
             if (!replyText) throw new Error("My AI returned an empty response.");
             // The final reply and its background-save tasks are checkpointed together
             // after the passive task records have been constructed below. Saving the
@@ -10179,7 +10307,7 @@ async function handleSendOnce() {
                 const hostedPendingEntries = specialistPromptEntries.filter(entry => !hostedResultsById.has(String(entry.assignment.agentId)));
                 const hostedCheckpointLock = { chain: Promise.resolve() };
                 const hostedSettled = await Promise.allSettled(hostedPendingEntries.map(async entry => {
-                    const result = await apiRequest({
+                    const result = await requestValidatedHostedChat({
                         action: "hostedChat",
                         model: selectedModel,
                         messages: entry.messages,
@@ -10215,7 +10343,7 @@ async function handleSendOnce() {
                 currentRequestSpecialistResults = specialistResults;
                 const synthesisMessages = buildMainAISynthesisMessages(promptMessages, specialistResults, text);
                 updateRequestProgress("Main AI: synthesizing specialist responses", "Received " + specialistResults.length + " specialist response(s). Combining them into one answer.");
-                data = await apiRequest({
+                data = await requestValidatedHostedChat({
                     action: "hostedChat",
                     model: selectedModel,
                     messages: synthesisMessages,
@@ -10264,7 +10392,7 @@ async function handleSendOnce() {
             const singleHostedMessages = getIsMainAIAutoMode() && specialistPromptEntries.length === 1
                 ? specialistPromptEntries[0].messages
                 : promptMessages;
-            data = await apiRequest({
+            data = await requestValidatedHostedChat({
                 action: "hostedChat",
                 model: selectedModel,
                 messages: singleHostedMessages,
