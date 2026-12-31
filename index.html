@@ -6315,6 +6315,7 @@ const ModelRegistry = Transformers.ModelRegistry || null;
 
 let generator = null;
 let actualDevice = "wasm";
+let actualDtype = "q8";
 const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
 let INPUT_TOKEN_BUDGET = 2048;
 let OUTPUT_TOKEN_BUDGET = 2048;
@@ -6332,37 +6333,66 @@ function configureModelCache() {
   env.allowLocalModels = false;
 }
 
-async function isQwenPipelineCached() {
+async function getCachedQwenDtypes() {
   configureModelCache();
+  const found = new Set();
+  // Check the exact quantized variants used by this loader. This avoids
+  // treating an old q4 cache as proof that q4f16/q8 is already present.
   if (ModelRegistry && typeof ModelRegistry.is_pipeline_cached === "function") {
-    try {
-      return Boolean(await ModelRegistry.is_pipeline_cached("text-generation", MODEL_ID, { dtype: "q4" }));
-    } catch (error) {
-      send(0, "progress", { message: "The built-in model-cache check was unavailable; checking browser cache entries instead. " + String(error && error.message || error) });
+    for (const dtype of ["q4f16", "q8", "q4"]) {
+      try {
+        if (await ModelRegistry.is_pipeline_cached("text-generation", MODEL_ID, { dtype: dtype })) found.add(dtype);
+      } catch (error) {
+        // Keep checking the other variants; a cache API failure is not fatal.
+      }
     }
   }
   try {
-    if (typeof caches === "undefined") return false;
-    const names = await caches.keys();
-    for (const name of names) {
-      const bucket = await caches.open(name);
-      const requests = await bucket.keys();
-      if (requests.some(request => /Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(decodeURIComponent(String(request.url || ""))))) return true;
+    if (typeof caches !== "undefined") {
+      const names = await caches.keys();
+      for (const name of names) {
+        const bucket = await caches.open(name);
+        const requests = await bucket.keys();
+        for (const request of requests) {
+          let url = String(request && request.url || "");
+          try { url = decodeURIComponent(url); } catch (_) {}
+          if (!/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) continue;
+          if (/model_q4f16|q4f16/i.test(url)) found.add("q4f16");
+          else if (/model_q8|model_int8|model_uint8|q8/i.test(url)) found.add("q8");
+          else if (/model_q4|q4/i.test(url)) found.add("q4");
+        }
+      }
     }
   } catch (error) {
-    return false;
+    // The registry result, if available, is still useful.
   }
-  return false;
+  return Array.from(found);
+}
+
+async function isQwenPipelineCached() {
+  const dtypes = await getCachedQwenDtypes();
+  return { cached: dtypes.length > 0, dtypes: dtypes };
 }
 
 async function checkModelCache(id) {
-  const cached = await isQwenPipelineCached();
-  send(id, "cacheStatus", { cached: cached, model: MODEL_ID, cacheKey: env.cacheKey });
+  const cacheInfo = await isQwenPipelineCached();
+  send(id, "cacheStatus", { cached: cacheInfo.cached, cachedDtypes: cacheInfo.dtypes, model: MODEL_ID, cacheKey: env.cacheKey });
+}
+
+function isAllocationFailure(error) {
+  const message = String(error && error.message || error || "");
+  return /std::bad_alloc|ERROR_CODE\s*:\s*6|failed to allocate|array buffer allocation failed|out of memory|oom|cannot allocate|can't create a session/i.test(message);
+}
+
+function explainQwenAllocationFailure(error, attempts) {
+  const detail = String(error && error.message || error || "Unknown ONNX Runtime allocation error");
+  const tried = (attempts || []).join("; ");
+  return "Qwen could not create its local ONNX session because the browser/runtime could not allocate enough memory. AI Hub tried the lower-memory model variants and did not keep restarting the worker. Attempted configurations: " + tried + ". Close other memory-heavy tabs or media previews, select Economy in Local RAM, then retry. Your cached model files and saved chats were not deleted. Technical detail: " + detail;
 }
 
 async function loadModel(id, options = {}) {
   if (generator) {
-    send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: true });
+    send(id, "ready", { device: actualDevice, dtype: actualDtype, model: MODEL_ID, cached: true });
     return;
   }
   configureModelCache();
@@ -6381,31 +6411,94 @@ async function loadModel(id, options = {}) {
     } catch (error) {
       webgpuAvailable = false;
     }
-  } else {
-    send(id, "progress", { message: "Automatic recovery is reloading Qwen with the CPU/WASM backend to avoid repeating a stalled WebGPU session." });
   }
+
+  const attempts = [];
+  let lastError = null;
+  // q4f16 is the smaller mixed-precision WebGPU export (483 MB in this model
+  // repository). q8 is the smaller standard CPU/WASM export (512 MB). The old
+  // q4 export is 786 MB, so it is only used as a cached compatibility fallback.
+  const cachedDtypes = cachedBeforeLoad.dtypes || [];
+  // Always choose q4f16 for WebGPU, even when the older q4 cache exists.
+  // q4f16 is the materially smaller export and avoids repeating the high-memory
+  // session configuration that caused the reported bad_alloc.
+  const gpuDtype = "q4f16";
+  const wasmDtype = "q8";
+
   if (webgpuAvailable) {
-    try {
-      generator = await pipeline("text-generation", MODEL_ID, {
-        dtype: "q4",
-        device: "webgpu",
-        progress_callback: progress_callback
-      });
-      actualDevice = "webgpu";
-    } catch (error) {
-      send(id, "progress", { message: "WebGPU could not initialize; switching to CPU/WASM. " + String(error && error.message || error) });
-      generator = null;
+    const gpuConfigs = [gpuDtype];
+    for (const dtype of gpuConfigs) {
+      try {
+        send(id, "progress", { message: "Creating the Qwen WebGPU session using " + dtype + " weights. This uses the smaller mixed-precision export when available." });
+        generator = await pipeline("text-generation", MODEL_ID, {
+          dtype: dtype,
+          device: "webgpu",
+          progress_callback: progress_callback
+        });
+        actualDevice = "webgpu";
+        actualDtype = dtype;
+        break;
+      } catch (error) {
+        generator = null;
+        lastError = error;
+        attempts.push("WebGPU/" + dtype + ": " + String(error && error.message || error));
+        send(id, "progress", { message: "WebGPU could not create the Qwen session with " + dtype + "; releasing that failed attempt and switching to the lower-memory CPU/WASM route." });
+        // Trying a larger cached q4 after a memory allocation failure would
+        // increase pressure, so stop GPU variants immediately in that case.
+        if (isAllocationFailure(error)) break;
+      }
     }
   }
+
   if (!generator) {
-    generator = await pipeline("text-generation", MODEL_ID, {
-      dtype: "q4",
-      device: "wasm",
-      progress_callback: progress_callback
-    });
-    actualDevice = "wasm";
+    try {
+      send(id, "progress", { message: (forceWasm ? "Using CPU/WASM recovery" : "Using CPU/WASM fallback") + " with " + wasmDtype + " weights and a single-threaded memory-conscious session." });
+      try {
+        if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
+          // A single WASM thread avoids unnecessary worker stacks on constrained browsers.
+          env.backends.onnx.wasm.numThreads = 1;
+        }
+      } catch (_) {}
+      generator = await pipeline("text-generation", MODEL_ID, {
+        dtype: wasmDtype,
+        device: "wasm",
+        progress_callback: progress_callback
+      });
+      actualDevice = "wasm";
+      actualDtype = wasmDtype;
+    } catch (error) {
+      generator = null;
+      lastError = error;
+      attempts.push("WASM/" + wasmDtype + ": " + String(error && error.message || error));
+
+      // Only try the older q4 cache if q8 failed for a non-memory reason.
+      // q4 is a larger 786 MB export and is not a sensible OOM fallback.
+      if (!isAllocationFailure(error) && cachedDtypes.includes("q4") && wasmDtype !== "q4") {
+        try {
+          send(id, "progress", { message: "The q8 CPU/WASM variant was unavailable for a non-memory reason; trying the already-cached q4 variant once." });
+          generator = await pipeline("text-generation", MODEL_ID, {
+            dtype: "q4",
+            device: "wasm",
+            progress_callback: progress_callback
+          });
+          actualDevice = "wasm";
+          actualDtype = "q4";
+        } catch (cachedFallbackError) {
+          generator = null;
+          lastError = cachedFallbackError;
+          attempts.push("WASM/q4 cached fallback: " + String(cachedFallbackError && cachedFallbackError.message || cachedFallbackError));
+        }
+      }
+    }
   }
-  send(id, "ready", { device: actualDevice, model: MODEL_ID, cached: cachedBeforeLoad });
+
+  if (!generator) {
+    if (isAllocationFailure(lastError)) {
+      throw new Error(explainQwenAllocationFailure(lastError, attempts));
+    }
+    throw new Error("Qwen could not initialize on WebGPU or CPU/WASM. AI Hub preserved the browser cache and did not delete the saved model. Attempts: " + attempts.join(" | "));
+  }
+  send(id, "ready", { device: actualDevice, dtype: actualDtype, model: MODEL_ID, cached: (cachedBeforeLoad.dtypes || []).includes(actualDtype), cachedDtypes: cachedBeforeLoad.dtypes });
 }
 
 function tokenCount(messages) {
@@ -6659,13 +6752,13 @@ function getLocalModelWorker() {
             return;
         }
         if (data.type === "cacheStatus") {
-            pending.resolve({ cached: data.cached === true, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cacheKey: data.cacheKey || "transformers-cache" });
+            pending.resolve({ cached: data.cached === true, cachedDtypes: Array.isArray(data.cachedDtypes) ? data.cachedDtypes : [], model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cacheKey: data.cacheKey || "transformers-cache" });
             return;
         }
         if (data.type === "ready") {
             localModelIsReady = true;
             localModelDevice = data.device || "wasm";
-            pending.resolve({ device: localModelDevice, model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cached: data.cached === true });
+            pending.resolve({ device: localModelDevice, dtype: data.dtype || "quantized", model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cached: data.cached === true, cachedDtypes: Array.isArray(data.cachedDtypes) ? data.cachedDtypes : [] });
             return;
         }
         if (data.type === "done") {
@@ -6852,13 +6945,13 @@ async function verifyLocalModelCache() {
     let registry = { cached: false, supported: false };
     try {
         const result = await localWorkerCommand("cacheStatus", {}, { timeoutMs: 90000 });
-        registry = { cached: result.cached === true, supported: true, cacheKey: result.cacheKey };
+        registry = { cached: result.cached === true, cachedDtypes: Array.isArray(result.cachedDtypes) ? result.cachedDtypes : [], supported: true, cacheKey: result.cacheKey };
     } catch (error) {
         registry.error = String(error && error.message || error);
     }
     const raw = await inspectLocalModelBrowserCache();
     const pipelineCached = registry.cached || raw.modelEntries > 0;
-    return Object.assign({}, raw, { pipelineCached: pipelineCached, registrySupported: registry.supported, registryError: registry.error || "", cacheKey: registry.cacheKey || "transformers-cache" });
+    return Object.assign({}, raw, { pipelineCached: pipelineCached, cachedDtypes: registry.cachedDtypes || [], registrySupported: registry.supported, registryError: registry.error || "", cacheKey: registry.cacheKey || "transformers-cache" });
 }
 function updateLocalModelStorageLabel(storageReport, cacheReport) {
     if (!localModelStorageLabel) return;
@@ -6968,7 +7061,7 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
             return await localWorkerCommand("load", { forceWasm: true }, loadCallbacks);
         }
     })().then(result => {
-        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + result.device.toUpperCase();
+        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + result.device.toUpperCase() + " · " + String(result.dtype || "quantized");
         loadLocalModelBtn.textContent = "Save My AI on Device";
         setStatus("Local model ready", "text-green-400");
         verifyLocalModelCache().then(cacheReport => {
@@ -6996,6 +7089,11 @@ loadLocalModelBtn.addEventListener("click", async () => {
     await saveLoadedLocalModelOnDevice();
     if (localModelIsReady) setStatus("Local model ready", "text-green-400");
 });
+
+function isLocalModelAllocationFailure(error) {
+    const message = String(error && error.message || error || "");
+    return /std::bad_alloc|ERROR_CODE\s*:\s*6|failed to allocate|array buffer allocation failed|out of memory|cannot allocate|can't create a session/i.test(message);
+}
 
 let cachedModelRestoreStarted = false;
 async function restoreCachedLocalModelOnStartup() {
@@ -7032,9 +7130,13 @@ async function restoreCachedLocalModelOnStartup() {
                 activeModelLabel.textContent = "Preparing My AI · " + detail;
             });
         } catch (firstError) {
-            // One automatic clean retry. The worker is rebuilt with CPU/WASM so a
-            // stale WebGPU context cannot block restoration on every page refresh.
-            console.warn("First automatic Qwen restore attempt failed; retrying with CPU/WASM:", firstError);
+            // Session allocation errors already tried the selected low-memory
+            // WebGPU/WASM variants inside the worker. Rebooting the worker here
+            // would repeat the same allocation and can make memory pressure worse.
+            if (isLocalModelAllocationFailure(firstError)) throw firstError;
+            // For non-memory startup failures, one clean worker retry can recover
+            // from a stale WebGPU context. The worker itself chooses q8 for WASM.
+            console.warn("First automatic Qwen restore attempt failed; retrying with the CPU/WASM backend:", firstError);
             if (localModelWorker) {
                 try { localModelWorker.terminate(); } catch (_) {}
                 localModelWorker = null;
@@ -7047,7 +7149,7 @@ async function restoreCachedLocalModelOnStartup() {
                 activeModelLabel.textContent = "Automatic load retry · " + detail;
             }, { forceWasm: true });
         }
-        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · restored";
+        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · " + String(restored.dtype || "quantized") + " · restored";
         loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
         localModelStorageReport = await requestPersistentModelStorage();
         const verified = await verifyLocalModelCache();
