@@ -5161,13 +5161,30 @@ function openChatDatabase() {
         };
         request.onsuccess = () => {
             chatDatabase = request.result;
-            chatDatabase.onversionchange = () => chatDatabase.close();
+            chatDatabase.onversionchange = () => {
+                try { chatDatabase.close(); } catch (_) {}
+                chatDatabase = null;
+                chatDatabasePromise = null;
+            };
             resolve(chatDatabase);
         };
-        request.onerror = () => reject(request.error || new Error("Could not open the local chat database."));
-        request.onblocked = () => reject(new Error("Local chat storage is blocked by another open AI Hub tab. Close the other tab and refresh."));
+        request.onerror = () => {
+            chatDatabase = null;
+            chatDatabasePromise = null;
+            reject(request.error || new Error("Could not open the local chat database."));
+        };
+        request.onblocked = () => {
+            chatDatabasePromise = null;
+            reject(new Error("Local chat storage is blocked by another open AI Hub tab. Close the other tab and refresh."));
+        };
     });
     return chatDatabasePromise;
+}
+
+function resetChatDatabaseConnection() {
+    try { if (chatDatabase) chatDatabase.close(); } catch (_) {}
+    chatDatabase = null;
+    chatDatabasePromise = null;
 }
 
 function readAllLocalChats(db) {
@@ -5228,26 +5245,178 @@ function addMessageToCurrentChat(message) {
         metadata: safeChatMetadata(message.metadata)
     });
     chat.updatedAt = new Date().toISOString();
-    persistChatRecord(chat);
+    const savePromise = persistChatRecord(chat);
+    savePromise.catch(error => console.warn("Chat message is visible but its local save needs recovery:", error));
+    return savePromise;
+}
+
+const CHAT_RECOVERY_JOURNAL_KEY = "ai_hub_chat_recovery_journal_v1";
+const CHAT_RECOVERY_JOURNAL_MAX_CHARS = 1400000;
+
+function cloneChatSnapshot(chat) {
+    if (typeof structuredClone === "function") return structuredClone(chat);
+    return JSON.parse(JSON.stringify(chat));
+}
+
+function createCompactChatSaveSnapshot(chat) {
+    const copy = cloneChatSnapshot(chat);
+    // Keep the conversation even if a large generated file caused an IndexedDB quota
+    // failure. The full generated file remains in memory during this session; only its
+    // reference and omission marker are retained in this emergency compact copy.
+    copy.generatedFiles = (Array.isArray(copy.generatedFiles) ? copy.generatedFiles : []).map(file => ({
+        id: String(file && file.id || ""),
+        name: String(file && file.name || "Generated file"),
+        type: String(file && file.type || "text/plain"),
+        size: Number(file && file.size || String(file && file.content || "").length),
+        content: "",
+        contentOmittedForStorage: true
+    }));
+    copy.generatedFilesCompacted = true;
+    return copy;
+}
+
+function createChatRecoveryJournalEntry(chat, compact = false) {
+    const source = chat || {};
+    const limitMessages = compact ? 18 : 45;
+    const contentLimit = compact ? 4500 : 10000;
+    return {
+        id: String(source.id || ""),
+        title: String(source.title || "New chat").slice(0, 100),
+        titleGenerated: source.titleGenerated === true,
+        topicAgentId: String(source.topicAgentId || ""),
+        topicAgentName: String(source.topicAgentName || ""),
+        createdAt: source.createdAt || new Date().toISOString(),
+        updatedAt: source.updatedAt || new Date().toISOString(),
+        generatedFiles: (Array.isArray(source.generatedFiles) ? source.generatedFiles : []).map(file => ({
+            id: String(file && file.id || ""), name: String(file && file.name || "Generated file"),
+            type: String(file && file.type || "text/plain"), size: Number(file && file.size || String(file && file.content || "").length),
+            content: "", contentOmittedForStorage: true
+        })).slice(0, 20),
+        generatedFilesCompacted: true,
+        messages: (Array.isArray(source.messages) ? source.messages : []).slice(-limitMessages).map(message => ({
+            role: String(message && message.role || "user"),
+            content: String(message && message.content || "").slice(0, contentLimit),
+            contextContent: String(message && message.contextContent || "").slice(0, contentLimit),
+            metadata: safeChatMetadata(message && message.metadata)
+        }))
+    };
+}
+
+function readChatRecoveryJournal() {
+    try {
+        const parsed = JSON.parse(localStorage.getItem(CHAT_RECOVERY_JOURNAL_KEY) || "[]");
+        return Array.isArray(parsed) ? parsed.filter(item => item && item.id && Array.isArray(item.messages)) : [];
+    } catch (error) {
+        console.warn("Could not read the chat recovery journal:", error);
+        return [];
+    }
+}
+
+function writeChatRecoveryJournal(chat) {
+    const entries = readChatRecoveryJournal().filter(item => String(item.id) !== String(chat.id));
+    let entry = createChatRecoveryJournalEntry(chat, false);
+    entries.unshift(entry);
+    let serialized = JSON.stringify(entries.slice(0, 8));
+    if (serialized.length > CHAT_RECOVERY_JOURNAL_MAX_CHARS) {
+        entry = createChatRecoveryJournalEntry(chat, true);
+        entries[0] = entry;
+        serialized = JSON.stringify(entries.slice(0, 5));
+    }
+    while (serialized.length > CHAT_RECOVERY_JOURNAL_MAX_CHARS && entries.length > 1) {
+        entries.pop();
+        serialized = JSON.stringify(entries);
+    }
+    if (serialized.length > CHAT_RECOVERY_JOURNAL_MAX_CHARS) throw new Error("The browser recovery journal is full.");
+    localStorage.setItem(CHAT_RECOVERY_JOURNAL_KEY, serialized);
+    return entry;
+}
+
+function removeChatRecoveryJournalEntry(chatId) {
+    try {
+        const next = readChatRecoveryJournal().filter(item => String(item.id) !== String(chatId));
+        if (next.length) localStorage.setItem(CHAT_RECOVERY_JOURNAL_KEY, JSON.stringify(next));
+        else localStorage.removeItem(CHAT_RECOVERY_JOURNAL_KEY);
+    } catch (error) { console.warn("Could not clear the recovered chat journal entry:", error); }
+}
+
+function mergeChatRecoveryJournalIntoChats(chats) {
+    const byId = new Map((Array.isArray(chats) ? chats : []).map(chat => [String(chat.id), chat]));
+    readChatRecoveryJournal().forEach(recovery => {
+        const existing = byId.get(String(recovery.id));
+        const recoveryTime = Date.parse(recovery.updatedAt || "") || 0;
+        const existingTime = existing ? (Date.parse(existing.updatedAt || "") || 0) : -1;
+        if (!existing || recoveryTime >= existingTime) byId.set(String(recovery.id), recovery);
+    });
+    return Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 }
 
 function persistChatRecord(chat) {
-    if (!chat) return Promise.resolve();
-    const snapshot = JSON.parse(JSON.stringify(chat));
+    if (!chat) return Promise.resolve({ saved: true, skipped: true });
+    let snapshot;
+    try { snapshot = cloneChatSnapshot(chat); }
+    catch (error) { return Promise.reject(error); }
     localChats.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
     renderChatHistory();
 
-    chatWriteQueue = chatWriteQueue.then(async () => {
-        const db = await openChatDatabase();
-        await writeLocalChat(db, snapshot);
-        chatStorageReady = true;
-        chatSaveStatus.textContent = "Saved on this computer · " + localChats.length + " chat(s)";
-    }).catch(error => {
+    // Keep the queue alive after a failed write, but return the individual operation's
+    // real result to callers. The previous implementation swallowed IndexedDB errors,
+    // so the UI could act as though the chat had been saved when it had not.
+    const operation = chatWriteQueue.catch(() => {}).then(async () => {
+        let db;
+        try {
+            db = await openChatDatabase();
+            await writeLocalChat(db, snapshot);
+            removeChatRecoveryJournalEntry(snapshot.id);
+            chatStorageReady = true;
+            chatSaveStatus.textContent = "Saved on this computer · " + localChats.length + " chat(s)";
+            chatSaveStatus.title = "The latest chat snapshot was confirmed by IndexedDB.";
+            return { saved: true, storage: "indexeddb", chatId: snapshot.id };
+        } catch (firstError) {
+            console.warn("Primary IndexedDB chat save failed; reopening and retrying:", firstError);
+            try {
+                resetChatDatabaseConnection();
+                db = await openChatDatabase();
+                await writeLocalChat(db, snapshot);
+                removeChatRecoveryJournalEntry(snapshot.id);
+                chatStorageReady = true;
+                chatSaveStatus.textContent = "Saved on this computer · " + localChats.length + " chat(s)";
+                chatSaveStatus.title = "The chat write succeeded after reopening the IndexedDB connection.";
+                return { saved: true, storage: "indexeddb-retry", chatId: snapshot.id };
+            } catch (retryError) {
+                console.warn("Reopened IndexedDB write failed; trying compact recovery:", retryError);
+            }
+            try {
+                const compact = createCompactChatSaveSnapshot(snapshot);
+                db = await openChatDatabase();
+                await writeLocalChat(db, compact);
+                removeChatRecoveryJournalEntry(snapshot.id);
+                chatStorageReady = true;
+                chatSaveStatus.textContent = "Chat saved · large generated-file contents kept only for this session";
+                chatSaveStatus.title = "The chat text and metadata were saved. Large generated file contents could not fit in browser storage.";
+                return { saved: true, storage: "indexeddb-compact", warning: String(firstError.message || firstError), chatId: snapshot.id };
+            } catch (compactError) {
+                try {
+                    const journalEntry = writeChatRecoveryJournal(snapshot);
+                    chatStorageReady = true;
+                    chatSaveStatus.textContent = "Chat saved to recovery journal · storage needs attention";
+                    chatSaveStatus.title = "IndexedDB failed; a compact copy of the conversation was saved to browser local storage. Export a backup when possible.";
+                    return { saved: true, storage: "local-recovery-journal", warning: String(compactError.message || compactError), journalMessages: journalEntry.messages.length, chatId: snapshot.id };
+                } catch (journalError) {
+                    chatStorageReady = false;
+                    chatSaveStatus.textContent = "SAVE FAILED · export chat backup now";
+                    chatSaveStatus.title = String(journalError.message || journalError);
+                    throw new Error("Chat could not be saved to IndexedDB or the recovery journal. IndexedDB: " + String(compactError.message || compactError) + ". Recovery journal: " + String(journalError.message || journalError));
+                }
+            }
+        }
+    });
+    chatWriteQueue = operation.catch(error => {
         console.warn("Local chat save failed:", error);
         chatStorageReady = false;
-        chatSaveStatus.textContent = "Local save problem: " + String(error.message || error).slice(0, 100);
+        chatSaveStatus.textContent = "SAVE FAILED · export chat backup now";
+        chatSaveStatus.title = String(error && error.message || error);
     });
-    return chatWriteQueue;
+    return operation;
 }
 
 // ====================================================
@@ -5550,6 +5719,7 @@ async function resumeRecoverableRequestJob(job) {
     if (savedFinalReply) {
         const existingLastAssistant = [...(messages || [])].reverse().find(item => item && item.role === "assistant");
         const alreadyDisplayed = Boolean(existingLastAssistant && String(existingLastAssistant.content || "").trim() === savedFinalReply);
+        let recoveryChatSaveError = "";
         if (!alreadyDisplayed) {
             const metadata = {
                 recoveredFromCheckpoint: true,
@@ -5560,12 +5730,13 @@ async function resumeRecoverableRequestJob(job) {
             const assistantRecord = { role: "assistant", content: savedFinalReply, metadata: metadata };
             messages.push(assistantRecord);
             if (messages.length > 100) messages = messages.slice(-100);
-            addMessageToCurrentChat(assistantRecord);
             playSuccessSound();
         }
+        try { await persistActiveChat(); }
+        catch (saveError) { recoveryChatSaveError = String(saveError && saveError.message || saveError); }
         const pendingTasks = Array.isArray(job.pendingPassiveWorkTasks) ? job.pendingPassiveWorkTasks.slice(0, 3) : [];
         const remainingTasks = pendingTasks.slice();
-        let requeueError = "";
+        let requeueError = recoveryChatSaveError;
         for (const task of pendingTasks) {
             try {
                 if (task && task.upgradeExistingArchive === true) {
@@ -5725,8 +5896,13 @@ async function persistPassiveTaskRecordLocally(task) {
             tx.onabort = () => reject(tx.error || new Error("Background task metadata write was interrupted."));
         });
     } catch (error) {
-        console.warn("Could not persist local background task metadata:", error);
+        const index = passiveWorkMemoryFallback.findIndex(item => String(item.id) === String(task && task.id));
+        if (index >= 0) passiveWorkMemoryFallback[index] = task;
+        else passiveWorkMemoryFallback.push(task);
+        console.warn("Could not persist local background task metadata; retained in memory and the request checkpoint:", error);
+        return false;
     }
+    return true;
 }
 
 async function refreshTopicBackgroundStatus() {
@@ -5801,12 +5977,15 @@ async function getPassiveTaskRecord(taskId) {
     if (!taskId) return null;
     try {
         const db = await openChatDatabase();
-        return await new Promise((resolve, reject) => {
+        const stored = await new Promise((resolve, reject) => {
             const tx = db.transaction("passiveTasks", "readonly");
             const request = tx.objectStore("passiveTasks").get(String(taskId));
             request.onsuccess = () => resolve(request.result || null);
             request.onerror = () => reject(request.error || new Error("Could not verify the queued background task."));
         });
+        const fallback = passiveWorkMemoryFallback.find(item => String(item.id) === String(taskId)) || null;
+        if (fallback && fallback.serverQueued === true) return fallback;
+        return stored || fallback || null;
     } catch (_) {
         return passiveWorkMemoryFallback.find(item => String(item.id) === String(taskId)) || null;
     }
@@ -5858,6 +6037,8 @@ async function updatePassiveWorkTask(task) {
             request.onerror = () => reject(request.error || new Error("Could not read existing background task."));
         });
         if (existing) merged = Object.assign({}, existing, task);
+        const fallbackExisting = passiveWorkMemoryFallback.find(item => String(item.id) === String(task.id));
+        if (fallbackExisting) merged = Object.assign({}, fallbackExisting, merged, task);
     } catch (readError) {
         const existing = passiveWorkMemoryFallback.find(item => item.id === task.id);
         if (existing) merged = Object.assign({}, existing, task);
@@ -5973,7 +6154,7 @@ async function processPassiveWorkTask(task) {
             knowledgeRoute: String(task.route || "general-knowledge"),
             workflowPlan: task.workflowPlan || null
         });
-        if (!saved || saved.ok !== true) throw new Error(saved && saved.error ? saved.error : "The server did not confirm the background conversation save.");
+        if (!saved || saved.ok !== true || saved.memoryWarning) throw new Error(saved && (saved.error || saved.memoryWarning) ? (saved.error || saved.memoryWarning) : "The server did not confirm the background conversation save.");
         task.turnSaved = true;
         task.answerKey = String(saved.knowledgeKey || "");
         task.savedStore = String(saved.memoryStore || "");
@@ -6202,12 +6383,13 @@ async function openSavedChat(chatId) {
 }
 
 async function exportAllChats() {
-    await persistActiveChat();
+    try { await persistActiveChat(); }
+    catch (saveError) { showFailoverNotification("The latest IndexedDB save failed. Exporting the current in-memory chats and recovery journal anyway.", "warning"); }
     const backup = {
         app: "AI Hub local chats",
         version: 1,
         exportedAt: new Date().toISOString(),
-        chats: localChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+        chats: mergeChatRecoveryJournalIntoChats(localChats).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -6246,7 +6428,7 @@ function storePendingInstantMessagesInActiveChat() {
     });
     if (messages.length > 100) messages = messages.slice(-100);
     chat.updatedAt = new Date().toISOString();
-    persistChatRecord(chat);
+    persistChatRecord(chat).catch(error => showFailoverNotification("This chat is visible, but its local save failed. Export a backup before closing this tab. " + String(error && error.message || error), "error"));
     requestLocalChatTitle(chat.id, modelSelect ? modelSelect.value : "my-ai").catch(error => console.warn("Could not title the instant chat:", error));
 }
 
@@ -6256,7 +6438,8 @@ async function initializeLocalChats() {
         try {
             const db = await openChatDatabase();
             const loaded = await readAllLocalChats(db);
-            localChats = loaded
+            const mergedLoaded = mergeChatRecoveryJournalIntoChats(loaded);
+            localChats = mergedLoaded
                 .filter(chat => chat && typeof chat.id === "string" && Array.isArray(chat.messages))
                 .map(chat => ({
                     id: chat.id,
@@ -6306,6 +6489,11 @@ async function initializeLocalChats() {
             renderActiveChat();
             renderChatHistory();
             await persistChatRecord(getActiveChatRecord());
+            if (readChatRecoveryJournal().length) {
+                for (const recoveredChat of localChats.slice(1, 8)) {
+                    try { await persistChatRecord(recoveredChat); } catch (recoverySaveError) { console.warn("A recovered chat remains in the browser recovery journal:", recoverySaveError); }
+                }
+            }
         } catch (error) {
             console.warn("AI Hub could not initialize local chat storage:", error);
             if (!localChats.length) localChats.push(createChatRecord());
@@ -6551,7 +6739,7 @@ function updateDeepWorkDisplay(state) {
             const researchMessage = { role: "assistant", content: state.finalReply, metadata: { smartMode: true } };
             messages.push(researchMessage);
             if (messages.length > 100) messages = messages.slice(-100);
-            addMessageToCurrentChat(researchMessage);
+            addMessageToCurrentChat(researchMessage).catch(error => showFailoverNotification("Deep Research finished, but the local chat save needs recovery. Export a backup before closing. " + String(error && error.message || error), "error"));
             requestLocalChatTitle(activeChatId, modelSelect.value);
             localStorage.setItem("ai_hub_deep_work_last_shown", String(state.jobId || ""));
             if (localStorage.getItem("ai_hub_deep_work_usage_id") !== String(state.jobId || "")) {
@@ -6796,6 +6984,38 @@ let OUTPUT_TOKEN_BUDGET = 2048;
 
 function send(id, type, extra) {
   self.postMessage(Object.assign({ id: id, type: type }, extra || {}));
+}
+
+// Small local models can occasionally enter a degenerate token loop. Detect
+// obvious repeated strings/word sequences early so we do not display thousands
+// of characters of nonsense or waste the entire output allocation.
+function detectDegenerateRepetition(text) {
+  const tail = String(text || "").slice(-5000);
+  if (!tail) return "";
+  if (/(.{2,14})\1{7,}/i.test(tail)) return "repeated character/token sequence";
+  const words = tail.match(/[A-Za-z0-9_'-]{2,24}/g) || [];
+  if (words.length >= 24) {
+    const lower = words.map(word => word.toLowerCase());
+    for (let n = 1; n <= 4; n++) {
+      let run = 1;
+      for (let i = 0; i + n * 2 <= lower.length; i++) {
+        let same = true;
+        for (let j = 0; j < n; j++) {
+          if (lower[i + j] !== lower[i + n + j]) { same = false; break; }
+        }
+        if (same) {
+          run++;
+          if (run >= 7) return "repeated word sequence";
+        } else {
+          run = 1;
+        }
+      }
+    }
+    const recent = lower.slice(-80);
+    const uniqueRatio = new Set(recent).size / Math.max(1, recent.length);
+    if (recent.length >= 48 && uniqueRatio < 0.12) return "very low-diversity token stream";
+  }
+  return "";
 }
 
 function configureModelCache() {
@@ -7111,33 +7331,54 @@ self.onmessage = async function(event) {
       }
       let streamed = "";
       let output = null;
-      const interruptCriteria = typeof InterruptableStoppingCriteria === "function" ? new InterruptableStoppingCriteria() : null;
-      activeGenerationStops.set(String(id), interruptCriteria);
+      let interruptCriteria = null;
       let generationAttempt = 0;
       const maxInWorkerGenerationRetries = 1;
       let memoryRecoveryAttempt = 0;
       const maxMemoryRecoveryAttempts = 2;
+      let useConstrainedDecoding = false;
       while (!output) {
+        // Each retry needs a fresh stopping-criteria instance; an interrupted
+        // criteria object must never be reused for the next generation attempt.
+        interruptCriteria = typeof InterruptableStoppingCriteria === "function" ? new InterruptableStoppingCriteria() : null;
+        activeGenerationStops.set(String(id), interruptCriteria);
         streamed = "";
+        let repetitionFailure = "";
         const streamer = new TextStreamer(generator.tokenizer, {
           skip_prompt: true,
           skip_special_tokens: true,
           callback_function: function(piece) {
             const chunk = String(piece || "");
+            if (repetitionFailure) return;
             streamed += chunk;
+            repetitionFailure = detectDegenerateRepetition(streamed);
+            if (repetitionFailure) {
+              // Interrupt the current decode at the first clear degeneration.
+              // If this Transformers.js build lacks interrupt support, generation
+              // still remains bounded by max_new_tokens and the output is discarded.
+              if (interruptCriteria && typeof interruptCriteria.interrupt === "function") interruptCriteria.interrupt();
+              send(id, "progress", { message: "Detected a repetitive local-model output loop. Stopping this attempt and switching to constrained decoding." });
+              return;
+            }
             send(id, "token", { text: chunk });
           }
         });
         try {
           output = await generator(prepared.messages, {
             max_new_tokens: OUTPUT_TOKEN_BUDGET,
-            do_sample: true,
-            temperature: 0.65,
-            top_p: 0.9,
-            repetition_penalty: 1.08,
+            do_sample: !useConstrainedDecoding,
+            temperature: useConstrainedDecoding ? undefined : 0.45,
+            top_p: useConstrainedDecoding ? undefined : 0.85,
+            repetition_penalty: useConstrainedDecoding ? 1.2 : 1.15,
+            no_repeat_ngram_size: 4,
             streamer: streamer,
             stopping_criteria: interruptCriteria || undefined
           });
+          if (repetitionFailure) {
+            const repetitionError = new Error("Local model entered a " + repetitionFailure + ". The malformed attempt was discarded.");
+            repetitionError.code = "LOCAL_GENERATION_REPETITION";
+            throw repetitionError;
+          }
           if (cancelledGenerationIds.has(String(id))) {
             cancelledGenerationIds.delete(String(id));
             activeGenerationStops.delete(String(id));
@@ -7152,9 +7393,27 @@ self.onmessage = async function(event) {
             return;
           }
           const generationMessage = String(generationError && generationError.message || generationError);
+          const isRepetitionFailure = generationError && generationError.code === "LOCAL_GENERATION_REPETITION" || /repetitive local-model output loop|repeated (?:character\/token|word) sequence|very low-diversity token stream/i.test(generationMessage);
           const isMemoryFailure = /out of memory|oom|allocation failed|memory access out of bounds|cannot allocate/i.test(generationMessage);
           const isLostWebGPU = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(generationMessage);
           const isContextFailure = /context length|maximum sequence|too many tokens|position embedding|input too long/i.test(generationMessage);
+          if (isRepetitionFailure && generationAttempt < maxInWorkerGenerationRetries) {
+            generationAttempt++;
+            useConstrainedDecoding = true;
+            streamed = "";
+            send(id, "retry", {
+              attempt: generationAttempt,
+              maxAttempts: maxInWorkerGenerationRetries,
+              modelReused: true,
+              reason: generationMessage,
+              detail: "Qwen began repeating tokens. The malformed text was discarded; retrying with deterministic, repetition-constrained decoding while keeping the same loaded model in memory."
+            });
+            await new Promise(resolve => setTimeout(resolve, 150));
+            continue;
+          }
+          if (isRepetitionFailure) {
+            throw new Error("Qwen repeatedly produced malformed/repetitive text, so AI Hub stopped rather than show corrupted output. The model stayed loaded. Try the same request with a hosted model or a shorter prompt. Details: " + generationMessage);
+          }
           if (isMemoryFailure && memoryRecoveryAttempt < maxMemoryRecoveryAttempts) {
             memoryRecoveryAttempt++;
             const previousInputBudget = effectiveInputBudget;
@@ -8278,8 +8537,10 @@ function requestLooksLikeWebResearch(text) {
 
 function getInstantSocialReply(text) {
     const query = String(text || "").trim();
-    if (/^(hi|hello|hey|yo|sup)(?:\s+there)?(?:[,! ]+(?:how are you(?: doing)?|how's it going|what's up))?[?.!, ]*$/i.test(query) || /^how are you(?: doing)?[?.! ]*$/i.test(query) || /^(what's up|whats up|how's it going)[?.! ]*$/i.test(query)) {
-        return "Hi! I'm ready to help. What are we working on?";
+    // Include natural short openers such as "hey, sup?" and "yo what's up?".
+    // These do not need Main AI delegation, Drive retrieval or Qwen generation.
+    if (/^(?:(?:hi|hello|hey|yo|sup)(?:\s+there)?(?:[,! ]+(?:sup|what's up|whats up|how are you(?: doing)?|how's it going))?|(?:hey|yo)[, ]+(?:sup|what's up|whats up))[?.!, ]*$/i.test(query) || /^how are you(?: doing)?[?.! ]*$/i.test(query) || /^(what's up|whats up|how's it going)[?.! ]*$/i.test(query)) {
+        return "Hey! I'm here and ready. What's up?";
     }
     if (/^(thanks|thank you|thx)[!. ]*$/i.test(query)) return "You're welcome!";
     if (/^(bye|goodbye)[!. ]*$/i.test(query)) return "Goodbye!";
@@ -8456,8 +8717,10 @@ async function handleSendOnce() {
         const assistantRecord = { role: "assistant", content: reply, metadata: { instantReply: true } };
         if (chatStorageReady && getActiveChatRecord()) {
             messages.push(userRecord, assistantRecord);
-            addMessageToCurrentChat(userRecord);
-            addMessageToCurrentChat(assistantRecord);
+            try { await addMessageToCurrentChat(userRecord); }
+            catch (saveError) { showFailoverNotification("The greeting is visible, but its local chat save needs recovery: " + String(saveError && saveError.message || saveError), "warning"); }
+            try { await addMessageToCurrentChat(assistantRecord); }
+            catch (saveError) { showFailoverNotification("The reply is visible, but its local chat save needs recovery: " + String(saveError && saveError.message || saveError), "warning"); }
             requestLocalChatTitle(activeChatId, selectedModel).catch(error => console.warn("Could not title the instant chat:", error));
         } else {
             pendingInstantChatMessages.push(userRecord, assistantRecord);
@@ -8562,7 +8825,10 @@ async function handleSendOnce() {
     if (!alreadyStoredForResume) {
         messages.push(userMessageRecord);
         if (messages.length > 100) messages = messages.slice(-100);
-        addMessageToCurrentChat(userMessageRecord);
+        try { await addMessageToCurrentChat(userMessageRecord); }
+        catch (chatSaveError) {
+            showFailoverNotification("Your prompt is in the request recovery draft, but chat-history storage failed. The answer can still be generated; export a backup before closing this tab. " + String(chatSaveError && chatSaveError.message || chatSaveError), "warning");
+        }
     }
 
     const selectedModel = modelSelect.value;
@@ -8667,7 +8933,8 @@ async function handleSendOnce() {
             const instantRecord = { role: "assistant", content: instantSocialReply, metadata: { instantReply: true } };
             messages.push(instantRecord);
             if (messages.length > 100) messages = messages.slice(-100);
-            addMessageToCurrentChat(instantRecord);
+            try { await addMessageToCurrentChat(instantRecord); }
+            catch (saveError) { showFailoverNotification("The instant reply is visible, but its chat save needs recovery: " + String(saveError && saveError.message || saveError), "warning"); }
             recordRuntimeEvent("instant_social_reply", { queryLength: text.length, modelLoadSkipped: true, driveCallsSkipped: true }, false);
             requestLocalChatTitle(activeChatId, selectedModel);
             incrementUsage();
@@ -9795,12 +10062,18 @@ async function handleSendOnce() {
         // stored separately in the current browser's local chat record.
         messages.push(assistantMessageRecord);
         if (messages.length > 100) messages = messages.slice(-100);
-        addMessageToCurrentChat({
-            role: assistantMessageRecord.role,
-            content: assistantMessageRecord.content,
-            metadata: assistantMessageRecord.metadata,
-            generatedFiles: compactReply.generatedFiles
-        });
+        let finalChatSaveError = "";
+        try {
+            await addMessageToCurrentChat({
+                role: assistantMessageRecord.role,
+                content: assistantMessageRecord.content,
+                metadata: assistantMessageRecord.metadata,
+                generatedFiles: compactReply.generatedFiles
+            });
+        } catch (chatSaveError) {
+            finalChatSaveError = String(chatSaveError && chatSaveError.message || chatSaveError);
+            console.warn("Assistant response could not be confirmed in local chat storage:", chatSaveError);
+        }
         let backgroundQueueError = "";
         const backgroundTasksToQueue = [passiveWorkTask].concat(window.__aiHubAdditionalPassiveTasks || []).filter(Boolean);
         const remainingBackgroundTasks = backgroundTasksToQueue.slice();
@@ -9822,17 +10095,20 @@ async function handleSendOnce() {
                 break;
             }
         }
-        if (backgroundQueueError) {
+        if (backgroundQueueError || finalChatSaveError) {
+            const saveErrors = [backgroundQueueError, finalChatSaveError].filter(Boolean).join(" | ");
             await finishActiveRequestJob("interrupted", {
-                stage: "background-save-pending",
-                progressTitle: "Answer displayed · background save pending",
-                progressDetail: "The answer is saved in this chat. Background learning remains in the local request checkpoint until Drive confirms it.",
-                lastError: backgroundQueueError,
+                stage: finalChatSaveError ? "chat-save-pending" : "background-save-pending",
+                progressTitle: finalChatSaveError ? "Answer generated · chat save needs recovery" : "Answer displayed · background save pending",
+                progressDetail: "The final answer and unfinished save work remain in the request checkpoint for recovery.",
+                lastError: saveErrors,
                 finalReply: String(reply || "").slice(0, 50000),
                 pendingPassiveWorkTasks: remainingBackgroundTasks
             });
-            if (memoryStatus) memoryStatus.innerText = "Answer saved · Drive background queue pending";
-            showFailoverNotification("Your answer is safe, but Drive did not confirm all background learning tasks. The pending work remains saved and can be resumed.", "warning");
+            if (memoryStatus) memoryStatus.innerText = finalChatSaveError ? "Chat save needs recovery" : "Answer saved · Drive background queue pending";
+            showFailoverNotification(finalChatSaveError
+                ? "The answer was generated, but local chat storage could not confirm it. A request checkpoint was retained so the answer can be recovered. Export a chat backup before closing if possible. " + finalChatSaveError
+                : "Your answer is safe, but Drive did not confirm all background learning tasks. The pending work remains saved and can be resumed.", "warning");
         } else {
             await finishActiveRequestJob("completed", { finalReply: String(reply || "").slice(0, 50000), pendingPassiveWorkTasks: [], completedStages: Array.from(new Set([...(activeRequestJobRecord && activeRequestJobRecord.completedStages || []), "answer-displayed", "background-work-queued"])) });
             if (memoryStatus && backgroundTasksToQueue.length) {
