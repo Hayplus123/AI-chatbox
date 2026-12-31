@@ -318,7 +318,7 @@
             <button id="addTopicAgentBtn" type="button" class="bg-emerald-700 hover:bg-emerald-600 border border-emerald-600 rounded px-2 py-1 text-xs" disabled>+ Topic</button>
         </label>
         <span id="topicAgentStatus" class="text-xs text-emerald-300/80" title="Knowledge is scoped to the selected top-level specialist.">Loading topic AIs…</span>
-        <span id="topicBackgroundStatus" class="text-xs text-sky-300/80" title="Cloudflare-only background organization can continue after this tab closes.">Background organizer: connecting…</span>
+        <span id="topicBackgroundStatus" class="text-xs text-sky-300/80" title="Cloudflare-only background organization can continue after this tab closes.">Cloudflare JSON workspace: connecting…</span>
 
     </div>
 <div class="mt-2 text-xs text-blue-300">
@@ -5109,8 +5109,8 @@ async function enqueuePassiveTaskOnServer(task, serverTaskId) {
     }
     if (topicBackgroundStatus) {
         topicBackgroundStatus.textContent = result.processorAvailable
-            ? "Background AI queued · continues when tab closes"
-            : "Background work queued · waiting for Cloudflare";
+            ? "Cloudflare task saved · continues when tab closes"
+            : "JSON task saved · waiting for Cloudflare";
         topicBackgroundStatus.title = result.note || "The server-side organizer is processing queued topic work.";
     }
     return result;
@@ -5140,12 +5140,14 @@ async function refreshTopicBackgroundStatus() {
         const pending = Number(counts.pending || 0) + Number(counts.retry || 0);
         const processing = Number(counts.processing || 0);
         const failed = Number(counts.failed || 0);
+        const active = Array.isArray(data.activeTasks) ? data.activeTasks : [];
+        const activeLabel = active.length ? " · " + String(active[0].specialist || active[0].kind || "Task") + ": " + String(active[0].stage || "working").replace(/-/g, " ") : "";
         topicBackgroundStatus.textContent = data.processorAvailable
-            ? "Cloudflare background AI · " + processing + " working · " + pending + " queued" + (failed ? " · " + failed + " failed" : "")
-            : "Waiting for Cloudflare · " + pending + " queued" + (failed ? " · " + failed + " failed" : "");
+            ? "Cloudflare JSON worker · " + processing + " working" + activeLabel + " · " + pending + " queued · " + Number(counts.completed || 0) + " completed" + (failed ? " · " + failed + " failed" : "")
+            : "Cloudflare unavailable · " + pending + " queued" + (failed ? " · " + failed + " failed" : "");
         topicBackgroundStatus.title = data.processorAvailable
-            ? "Apps Script runs the Cloudflare Workers AI organizer on a one-minute trigger. Cloudflare is the sole AI provider for background organization; Groq is never used by this worker."
-            : "Background tasks remain queued in Drive until CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are configured. This worker will not use Groq or another AI provider.";
+            ? "Apps Script orchestrates separate Drive JSON documents: Task_Queue, AI_Responses, Processing_State, Completed_Tasks, Failed_Tasks and AI_Logs. Cloudflare Workers AI is the only background AI. The worker can continue after this tab closes." + (active.length ? " Current stage: " + active.map(item => [item.specialist, item.stage, item.detail].filter(Boolean).join(" — ")).join(" | ") : "")
+            : "JSON task documents remain in Drive until CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are configured. This worker will not use Groq or another AI provider.";
     } catch (error) {
         topicBackgroundStatus.textContent = "Background organizer · status unavailable";
         topicBackgroundStatus.title = String(error && error.message || error);
