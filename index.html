@@ -226,7 +226,7 @@
         <div class="flex flex-wrap items-center gap-3">
             <h1 class="text-xl font-bold">🤖 AI Hub & Dataset Collector</h1>
             <span id="status" class="text-xs bg-gray-800 text-green-400 px-3 py-2 rounded-full">● Browser-local AI</span>
-            <button id="loadLocalModelBtn" type="button" class="hidden" aria-hidden="true" tabindex="-1">Automatic model loader</button>
+            <button id="loadLocalModelBtn" type="button" class="hidden" aria-hidden="true" tabindex="-1">Automatic cached model manager</button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
             <button id="openTrainingBtn" type="button" class="bg-purple-700 hover:bg-purple-600 px-3 py-2 rounded-lg text-xs font-medium">🧠 Training</button>
@@ -469,6 +469,7 @@ Select My AI or a backup model and start chatting.
         </div>
     </div>
     <div id="attachmentList" class="hidden flex flex-wrap gap-2 mb-3"></div>
+    <div id="requestRecoveryPanel" class="hidden mb-3 rounded-xl border border-amber-700/60 bg-amber-950/25 p-3" role="status" aria-live="polite"></div>
     <div class="flex gap-3 w-full">
         <textarea id="userInput" rows="1" placeholder="Type your message or attach a file..." class="flex-1 min-w-0 bg-gray-950 border border-gray-700 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 resize-none"></textarea>
         <button id="sendBtn" type="button" class="bg-blue-600 hover:bg-blue-500 text-white font-medium px-6 py-3 rounded-xl text-sm transition-colors shrink-0">Send</button>
@@ -514,6 +515,7 @@ const sendBtn = document.getElementById("sendBtn");
 const attachmentInput = document.getElementById("attachmentInput");
 const attachBtn = document.getElementById("attachBtn");
 const attachmentList = document.getElementById("attachmentList");
+const requestRecoveryPanel = document.getElementById("requestRecoveryPanel");
 const modelSelect = document.getElementById("modelSelect");
 const searchToggle = document.getElementById("searchToggle");
 const searchControl = document.getElementById("searchControl");
@@ -624,12 +626,17 @@ let chatDatabasePromise = null;
 let chatWriteQueue = Promise.resolve();
 let chatStorageReady = false;
 let chatInitializationPromise = null;
+let activeRequestJobRecord = null;
+let requestJobSaveChain = Promise.resolve();
+let requestJobSaveTimer = null;
+let pendingRequestResumeJob = null;
+let requestRecoveryPanelReady = false;
 // Instant greeting replies can finish before IndexedDB has loaded. Keep their
 // records here until initializeLocalChats() creates or restores the active chat.
 let pendingInstantChatMessages = [];
 const chatTitleRequests = new Set();
 const CHAT_DATABASE_NAME = "AIHubLocalChatDatabase";
-const CHAT_DATABASE_VERSION = 2;
+const CHAT_DATABASE_VERSION = 3;
 let isSending = false;
 let attachmentQueue = [];
 let attachmentUploading = false;
@@ -5139,11 +5146,17 @@ function openChatDatabase() {
                 const store = db.createObjectStore("chats", { keyPath: "id" });
                 store.createIndex("updatedAt", "updatedAt", { unique: false });
             }
-            // Version 2 adds a durable queue for non-answer work. Existing chats
-            // are preserved; this is an additive IndexedDB upgrade only.
+            // Version 2 adds the durable passive-work queue.
             if (!db.objectStoreNames.contains("passiveTasks")) {
                 const tasks = db.createObjectStore("passiveTasks", { keyPath: "id" });
                 tasks.createIndex("createdAt", "createdAt", { unique: false });
+            }
+            // Version 3 adds resumable foreground request checkpoints. Existing
+            // chats and passive tasks are preserved; this is additive only.
+            if (!db.objectStoreNames.contains("requestJobs")) {
+                const jobs = db.createObjectStore("requestJobs", { keyPath: "id" });
+                jobs.createIndex("updatedAt", "updatedAt", { unique: false });
+                jobs.createIndex("status", "status", { unique: false });
             }
         };
         request.onsuccess = () => {
@@ -5237,6 +5250,416 @@ function persistChatRecord(chat) {
     return chatWriteQueue;
 }
 
+// ====================================================
+// DURABLE FOREGROUND REQUEST CHECKPOINTS
+// Saves the request plan, completed specialist work and recent streamed output
+// in IndexedDB. A tab crash cannot preserve ONNX's internal runtime state, but
+// completed stages and partial text can be recovered without starting over.
+// ====================================================
+
+function cloneRequestJob(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function compactRequestJobForStorage(record) {
+    const copy = cloneRequestJob(record);
+    if (typeof copy.partialOutput === "string" && copy.partialOutput.length > 12000) {
+        copy.partialOutput = copy.partialOutput.slice(-12000);
+        copy.partialOutputCompacted = true;
+    }
+    if (typeof copy.webContextSnapshot === "string" && copy.webContextSnapshot.length > 12000) {
+        copy.webContextSnapshot = copy.webContextSnapshot.slice(0, 12000);
+        copy.webContextCompacted = true;
+    }
+    if (typeof copy.attachmentContextSnapshot === "string" && copy.attachmentContextSnapshot.length > 65000) {
+        copy.attachmentContextSnapshot = copy.attachmentContextSnapshot.slice(0, 65000);
+        copy.attachmentContextCompacted = true;
+    }
+    if (typeof copy.mediaMemoryContextSnapshot === "string" && copy.mediaMemoryContextSnapshot.length > 18000) {
+        copy.mediaMemoryContextSnapshot = copy.mediaMemoryContextSnapshot.slice(0, 18000);
+        copy.mediaMemoryContextCompacted = true;
+    }
+    if (Array.isArray(copy.specialistResults)) {
+        copy.specialistResults = copy.specialistResults.slice(0, 3).map(item => Object.assign({}, item, {
+            reply: String(item && item.reply || "").slice(-10000),
+            trainingMatches: Array.isArray(item && item.trainingMatches) ? item.trainingMatches.slice(0, 5) : []
+        }));
+    }
+    if (Array.isArray(copy.pendingPassiveWorkTasks)) {
+        copy.pendingPassiveWorkTasks = copy.pendingPassiveWorkTasks.slice(0, 3).map(task => ({
+            id: String(task && task.id || ""),
+            kind: String(task && task.kind || "learn-turn"),
+            topicAgentId: String(task && task.topicAgentId || ""),
+            topicAgentName: String(task && task.topicAgentName || ""),
+            model: String(task && task.model || ""),
+            messages: Array.isArray(task && task.messages) ? task.messages.slice(-4).map(message => ({ role: String(message && message.role || "user"), content: String(message && message.content || "").slice(-6000) })) : [],
+            query: String(task && task.query || "").slice(0, 1200),
+            reply: String(task && task.reply || "").slice(-9000),
+            route: String(task && task.route || "general-knowledge"),
+            workflowPlan: task && task.workflowPlan || null,
+            trainingMatches: Array.isArray(task && task.trainingMatches) ? task.trainingMatches.slice(0, 5) : [],
+            webQuery: String(task && task.webQuery || "").slice(0, 400),
+            webContext: String(task && task.webContext || "").slice(0, 9000),
+            searchSource: String(task && task.searchSource || "").slice(0, 120),
+            classify: task && task.classify !== false,
+            turnSaved: task && task.turnSaved === true,
+            answerKey: String(task && task.answerKey || ""),
+            serverQueued: task && task.serverQueued === true,
+            serverTaskId: String(task && task.serverTaskId || ""),
+            upgradeExistingArchive: task && task.upgradeExistingArchive === true
+        }));
+    }
+    return copy;
+}
+
+function writeRequestJobRecord(record) {
+    return openChatDatabase().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction("requestJobs", "readwrite");
+        tx.objectStore("requestJobs").put(record);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Could not save the request checkpoint."));
+        tx.onabort = () => reject(tx.error || new Error("The request checkpoint save was interrupted."));
+    }));
+}
+
+let requestJobLastSaveError = "";
+function queueRequestJobWrite(snapshot) {
+    const write = requestJobSaveChain.then(async () => {
+        try {
+            await writeRequestJobRecord(snapshot);
+            requestJobLastSaveError = "";
+        } catch (firstError) {
+            const quotaFailure = /quota|storage.*full|disk.*full|exceeded/i.test(String(firstError && firstError.message || firstError));
+            if (!quotaFailure) throw firstError;
+            const compact = compactRequestJobForStorage(snapshot);
+            compact.checkpointCompactedForQuota = true;
+            await writeRequestJobRecord(compact);
+            requestJobLastSaveError = "Checkpoint was compacted because browser storage was nearly full.";
+        }
+    });
+    requestJobSaveChain = write.catch(error => {
+        requestJobLastSaveError = String(error && error.message || error || "Unknown checkpoint save error");
+        console.warn("Could not persist the request checkpoint:", error);
+    });
+    return write;
+}
+
+function persistActiveRequestCheckpoint(patch = {}, options = {}) {
+    if (!activeRequestJobRecord) return Promise.resolve();
+    Object.assign(activeRequestJobRecord, patch || {});
+    activeRequestJobRecord.updatedAt = new Date().toISOString();
+    activeRequestJobRecord.checkpointVersion = 2;
+
+    if (options.immediate) {
+        if (requestJobSaveTimer) clearTimeout(requestJobSaveTimer);
+        requestJobSaveTimer = null;
+        return flushActiveRequestCheckpoint();
+    }
+
+    // Do not JSON-clone/stringify the entire job on every token. That was
+    // allocating large temporary strings repeatedly and could itself cause
+    // the near-completion memory crash. Snapshot once, when the debounce fires.
+    if (!requestJobSaveTimer) {
+        requestJobSaveTimer = setTimeout(() => {
+            requestJobSaveTimer = null;
+            flushActiveRequestCheckpoint().catch(error => console.warn("Checkpoint flush failed:", error));
+        }, Math.max(900, Number(options.delayMs || 1200)));
+    }
+    return Promise.resolve();
+}
+
+async function flushActiveRequestCheckpoint() {
+    if (requestJobSaveTimer) {
+        clearTimeout(requestJobSaveTimer);
+        requestJobSaveTimer = null;
+    }
+    if (!activeRequestJobRecord) return requestJobSaveChain;
+    // Clone only once per actual disk write, not once per streamed token.
+    let snapshot;
+    try {
+        snapshot = compactRequestJobForStorage(activeRequestJobRecord);
+    } catch (error) {
+        requestJobLastSaveError = String(error && error.message || error);
+        throw error;
+    }
+    await queueRequestJobWrite(snapshot);
+    return requestJobSaveChain;
+}
+
+function makeRequestDriveContextSnapshot(source) {
+    if (!source || typeof source !== "object") return null;
+    const safeMatches = (Array.isArray(source.trainingMatches) ? source.trainingMatches : []).slice(0, 5).map(item => ({
+        key: String(item && item.key || "").slice(0, 180),
+        title: String(item && item.title || "").slice(0, 220),
+        topic: String(item && item.topic || "").slice(0, 160),
+        summary: String(item && item.summary || "").slice(0, 900),
+        subject: String(item && item.subject || "").slice(0, 100),
+        subsubject: String(item && item.subsubject || "").slice(0, 120)
+    }));
+    return {
+        ok: true,
+        localOnly: source.localOnly === true,
+        topicAgent: source.topicAgent && typeof source.topicAgent === "object" ? {
+            id: String(source.topicAgent.id || ""),
+            name: String(source.topicAgent.name || ""),
+            description: String(source.topicAgent.description || "").slice(0, 500)
+        } : null,
+        systemPrompt: String(source.systemPrompt || "").slice(0, 9000),
+        memoryContext: String(source.memoryContext || "").slice(0, 9000),
+        trainingContext: String(source.trainingContext || "").slice(0, 12000),
+        commonKnowledgeContext: String(source.commonKnowledgeContext || "").slice(0, 6000),
+        fastReply: String(source.fastReply || "").slice(0, 3000),
+        trainingMatches: safeMatches,
+        smartRoute: source.smartRoute && typeof source.smartRoute === "object" ? source.smartRoute : null,
+        memoryMatches: Number(source.memoryMatches || 0),
+        trainingWarning: String(source.trainingWarning || "").slice(0, 800),
+        commonKnowledgeWarning: String(source.commonKnowledgeWarning || "").slice(0, 800)
+    };
+}
+
+function createRequestJobId() {
+    return (window.crypto && crypto.randomUUID)
+        ? "request-" + crypto.randomUUID()
+        : "request-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+}
+
+async function beginRequestJobCheckpoint(data, resumeJob = null) {
+    if (resumeJob && resumeJob.id) {
+        activeRequestJobRecord = Object.assign({}, resumeJob, {
+            status: "running",
+            resumedAt: new Date().toISOString(),
+            lastError: ""
+        });
+    } else {
+        activeRequestJobRecord = {
+            id: createRequestJobId(),
+            status: "running",
+            stage: "request-accepted",
+            progressTitle: "Request accepted",
+            progressDetail: "The request is saved locally and can be recovered if the tab closes.",
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            chatId: String(data.chatId || activeChatId || ""),
+            text: String(data.text || "").slice(0, 20000),
+            model: String(data.model || LOCAL_MODEL_ID),
+            topicAgentId: String(data.topicAgentId || getActiveTopicAgentId()),
+            routingMode: String(data.routingMode || (getIsMainAIAutoMode() ? "main-ai-auto" : "manual-topic")),
+            fastMode: data.fastMode === true,
+            smartMode: data.smartMode === true,
+            manualSearch: data.manualSearch === true,
+            attachments: Array.isArray(data.attachments) ? data.attachments.slice(0, 4) : [],
+            processorPlan: null,
+            specialistAssignments: [],
+            specialistResults: [],
+            partialOutput: "",
+            finalReply: "",
+            completedStages: [],
+            checkpointVersion: 1
+        };
+    }
+    await persistActiveRequestCheckpoint({ status: "running" }, { immediate: true });
+    return activeRequestJobRecord.id;
+}
+
+async function finishActiveRequestJob(status, patch = {}) {
+    if (!activeRequestJobRecord) return;
+    await persistActiveRequestCheckpoint(Object.assign({
+        status: status,
+        finishedAt: status === "completed" ? new Date().toISOString() : "",
+        updatedAt: new Date().toISOString()
+    }, patch), { immediate: true });
+    activeRequestJobRecord = null;
+}
+
+async function getRecoverableRequestJobs() {
+    try {
+        const db = await openChatDatabase();
+        const stored = await new Promise((resolve, reject) => {
+            const tx = db.transaction("requestJobs", "readonly");
+            const request = tx.objectStore("requestJobs").getAll();
+            request.onsuccess = () => resolve(Array.isArray(request.result) ? request.result : []);
+            request.onerror = () => reject(request.error || new Error("Could not read recoverable request checkpoints."));
+        });
+        const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        return stored.filter(job => job && ["running", "interrupted", "failed"].includes(String(job.status || "")) && (Date.parse(job.updatedAt || job.createdAt || "") || 0) >= cutoff)
+            .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))).slice(0, 5);
+    } catch (error) {
+        console.warn("Could not read interrupted request checkpoints:", error);
+        return [];
+    }
+}
+
+async function updateRequestJobStatus(jobId, status, patch = {}) {
+    if (!jobId) return;
+    try {
+        const db = await openChatDatabase();
+        const current = await new Promise((resolve, reject) => {
+            const tx = db.transaction("requestJobs", "readonly");
+            const request = tx.objectStore("requestJobs").get(jobId);
+            request.onsuccess = () => resolve(request.result || null);
+            request.onerror = () => reject(request.error || new Error("Could not read the request checkpoint."));
+        });
+        if (!current) return;
+        Object.assign(current, patch, { status: status, updatedAt: new Date().toISOString() });
+        await writeRequestJobRecord(current);
+    } catch (error) {
+        console.warn("Could not update interrupted request status:", error);
+    }
+}
+
+async function discardRecoverableRequestJob(jobId) {
+    try {
+        const db = await openChatDatabase();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("requestJobs", "readwrite");
+            tx.objectStore("requestJobs").delete(jobId);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error("Could not remove the saved request checkpoint."));
+        });
+    } catch (error) { console.warn("Could not discard request checkpoint:", error); }
+    await renderRecoverableRequestJobs();
+}
+
+async function resumeRecoverableRequestJob(job) {
+    if (!job || !job.text) return;
+    if (isSending) {
+        showFailoverNotification("Stop or finish the current request before recovering another one.", "warning");
+        return;
+    }
+    if (job.chatId && localChats.some(chat => chat.id === job.chatId)) {
+        const chat = localChats.find(item => item.id === job.chatId);
+        activeChatId = chat.id;
+        messages = (chat.messages || []).slice(-100).map(item => ({ role: item.role, content: String(item.contextContent || item.content || ""), metadata: safeChatMetadata(item.metadata) }));
+        renderActiveChat();
+        renderChatHistory();
+    }
+    if (job.model && Array.from(modelSelect.options).some(option => option.value === job.model)) {
+        modelSelect.value = job.model;
+        updateSearchAvailability();
+        updateUsageDisplay();
+    }
+    if (job.topicAgentId) setActiveTopicAgentSelection(job.topicAgentId, true);
+    userInput.value = String(job.text).slice(0, 20000);
+    userInput.style.height = "auto";
+    userInput.style.height = Math.min(userInput.scrollHeight, 180) + "px";
+
+    // If the answer was fully generated and checkpointed, restore it directly.
+    // Do not rerun planning, retrieval or Qwen just because the tab closed
+    // between final generation and displaying the finished message.
+    const savedFinalReply = String(job.finalReply || "").trim();
+    if (savedFinalReply) {
+        const existingLastAssistant = [...(messages || [])].reverse().find(item => item && item.role === "assistant");
+        const alreadyDisplayed = Boolean(existingLastAssistant && String(existingLastAssistant.content || "").trim() === savedFinalReply);
+        if (!alreadyDisplayed) {
+            const metadata = {
+                recoveredFromCheckpoint: true,
+                mainAI: String(job.routingMode || "") === "main-ai-auto",
+                specialistsUsed: (Array.isArray(job.specialistAssignments) ? job.specialistAssignments : []).map(item => String(item.agentName || item.agentId || "")).filter(Boolean)
+            };
+            appendMessage("assistant", savedFinalReply, metadata);
+            const assistantRecord = { role: "assistant", content: savedFinalReply, metadata: metadata };
+            messages.push(assistantRecord);
+            if (messages.length > 100) messages = messages.slice(-100);
+            addMessageToCurrentChat(assistantRecord);
+            playSuccessSound();
+        }
+        const pendingTasks = Array.isArray(job.pendingPassiveWorkTasks) ? job.pendingPassiveWorkTasks.slice(0, 3) : [];
+        const remainingTasks = pendingTasks.slice();
+        let requeueError = "";
+        for (const task of pendingTasks) {
+            try {
+                if (task && task.upgradeExistingArchive === true) {
+                    await updatePassiveWorkTask(task);
+                    const storedTask = await getPassiveTaskRecord(task.id);
+                    if (!storedTask || storedTask.serverQueued !== true) throw new Error("Drive did not confirm the archived-source task upgrade.");
+                } else {
+                    await enqueuePassiveWorkTaskAndConfirm(task);
+                }
+                const index = remainingTasks.findIndex(item => String(item && item.id) === String(task && task.id));
+                if (index >= 0) remainingTasks.splice(index, 1);
+                await updateRequestJobStatus(job.id, "interrupted", { finalReply: savedFinalReply, pendingPassiveWorkTasks: remainingTasks, stage: "background-save-recovery", lastError: "" });
+            } catch (queueError) {
+                requeueError = String(queueError && queueError.message || queueError);
+                break;
+            }
+        }
+        await updateRequestJobStatus(job.id, requeueError ? "interrupted" : "completed", {
+            finalReply: savedFinalReply,
+            pendingPassiveWorkTasks: remainingTasks,
+            stage: requeueError ? "background-save-pending" : "answer-displayed",
+            lastError: requeueError,
+            finishedAt: requeueError ? "" : new Date().toISOString(),
+            completedStages: Array.from(new Set([...(job.completedStages || []), "answer-generated", "answer-displayed", "recovered-final-reply", ...(requeueError ? [] : ["background-tasks-requeued"])]))
+        });
+        if (requeueError) showFailoverNotification("The answer was recovered, but its background tasks are still waiting for the Drive queue: " + requeueError, "warning");
+        clearPendingRequestDraft();
+        if (requestRecoveryPanel) requestRecoveryPanel.classList.add("hidden");
+        memoryStatus.innerText = requeueError ? "Answer recovered · background save pending" : "Recovered completed answer";
+        memoryStatus.className = requeueError ? "text-xs bg-amber-900/30 text-amber-300 px-3 py-2 rounded-full" : "text-xs bg-green-900/30 text-green-300 px-3 py-2 rounded-full";
+        setStatus(requeueError ? "Answer recovered · background save pending" : "Recovered completed answer", requeueError ? "text-yellow-400" : "text-green-400");
+        await renderRecoverableRequestJobs();
+        return;
+    }
+
+    const attachmentNames = Array.isArray(job.attachments) ? job.attachments.map(item => String(item.name || "Attachment")) : [];
+    if (attachmentNames.length && !String(job.attachmentContextSnapshot || "").trim()) {
+        showFailoverNotification("The interrupted request referenced attachment(s): " + attachmentNames.join(", ") + ". Its local text/evidence checkpoint was not complete yet. Reattach those files before resuming so the AI does not answer without them.", "warning");
+        if (requestRecoveryPanel) requestRecoveryPanel.classList.add("hidden");
+        return;
+    }
+    pendingRequestResumeJob = job;
+    if (requestRecoveryPanel) requestRecoveryPanel.classList.add("hidden");
+    showFailoverNotification("Recovered the saved processing checkpoint. Completed specialist work, source evidence and generated text will be reused where available.", "success");
+    handleSend();
+}
+
+async function renderRecoverableRequestJobs() {
+    if (!requestRecoveryPanel) return;
+    const jobs = await getRecoverableRequestJobs();
+    requestRecoveryPanel.replaceChildren();
+    if (!jobs.length) {
+        requestRecoveryPanel.classList.add("hidden");
+        requestRecoveryPanelReady = true;
+        return;
+    }
+    requestRecoveryPanel.classList.remove("hidden");
+    const heading = document.createElement("div");
+    heading.className = "text-sm font-semibold text-amber-200 mb-1";
+    heading.textContent = "Saved processing checkpoint";
+    requestRecoveryPanel.appendChild(heading);
+    const intro = document.createElement("p");
+    intro.className = "text-xs text-gray-300 mb-2";
+    intro.textContent = "A previous request did not finish. Its completed stages and generated text were saved on this device.";
+    requestRecoveryPanel.appendChild(intro);
+    jobs.forEach(job => {
+        const row = document.createElement("div");
+        row.className = "flex flex-wrap items-center gap-2 border-t border-amber-800/40 py-2";
+        const details = document.createElement("div");
+        details.className = "flex-1 min-w-0";
+        const title = document.createElement("div");
+        title.className = "text-xs font-medium text-white truncate";
+        title.textContent = String(job.text || "Interrupted request").slice(0, 120);
+        const stage = document.createElement("div");
+        stage.className = "text-xs text-amber-200/80";
+        stage.textContent = "Last saved stage: " + String(job.progressTitle || job.stage || "Processing") + (Array.isArray(job.specialistResults) && job.specialistResults.length ? " · " + job.specialistResults.length + " specialist result(s) saved" : "");
+        details.append(title, stage);
+        row.appendChild(details);
+        const resume = document.createElement("button");
+        resume.type = "button";
+        resume.className = "rounded-lg bg-amber-700 hover:bg-amber-600 px-3 py-2 text-xs font-semibold";
+        resume.textContent = Array.isArray(job.attachments) && job.attachments.length ? "Restore prompt" : "Resume";
+        resume.addEventListener("click", () => resumeRecoverableRequestJob(job));
+        row.appendChild(resume);
+        const discard = document.createElement("button");
+        discard.type = "button";
+        discard.className = "rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 text-xs";
+        discard.textContent = "Discard";
+        discard.addEventListener("click", () => discardRecoverableRequestJob(job.id));
+        row.appendChild(discard);
+        requestRecoveryPanel.appendChild(row);
+    });
+    requestRecoveryPanelReady = true;
+}
 
 
 // ====================================================
@@ -5372,6 +5795,32 @@ async function enqueuePassiveWorkTask(task) {
 
     schedulePassiveWorkDrain(3500);
     return entry.id;
+}
+
+async function getPassiveTaskRecord(taskId) {
+    if (!taskId) return null;
+    try {
+        const db = await openChatDatabase();
+        return await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readonly");
+            const request = tx.objectStore("passiveTasks").get(String(taskId));
+            request.onsuccess = () => resolve(request.result || null);
+            request.onerror = () => reject(request.error || new Error("Could not verify the queued background task."));
+        });
+    } catch (_) {
+        return passiveWorkMemoryFallback.find(item => String(item.id) === String(taskId)) || null;
+    }
+}
+
+async function enqueuePassiveWorkTaskAndConfirm(task) {
+    const taskId = String(task && task.id || makePassiveWorkId());
+    if (task && task.id && task.serverQueued === true) return taskId;
+    const id = task && task.id ? await enqueuePassiveWorkTask(task) : await enqueuePassiveWorkTask(Object.assign({}, task || {}, { id: taskId }));
+    const stored = await getPassiveTaskRecord(id);
+    if (!stored || stored.serverQueued !== true) {
+        throw new Error("The task is saved locally, but Apps Script did not confirm its Drive-backed queue. It remains in the request checkpoint for recovery.");
+    }
+    return id;
 }
 
 async function getNextPassiveWorkTask() {
@@ -6331,8 +6780,14 @@ const pipeline = Transformers.pipeline;
 const TextStreamer = Transformers.TextStreamer;
 const env = Transformers.env;
 const ModelRegistry = Transformers.ModelRegistry || null;
+const InterruptableStoppingCriteria = Transformers.InterruptableStoppingCriteria || null;
 
 let generator = null;
+// Module workers run in strict mode: this promise must be declared. It prevents
+// duplicate pipeline creation if a load command arrives while Qwen is initializing.
+let modelLoadPromise = null;
+const activeGenerationStops = new Map();
+const cancelledGenerationIds = new Set();
 let actualDevice = "wasm";
 let actualDtype = "q8";
 const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
@@ -6352,44 +6807,40 @@ function configureModelCache() {
   env.allowLocalModels = false;
 }
 
-async function getCachedQwenDtypes() {
+async function getCachedQwenDtypes(preferredDtype = "") {
   configureModelCache();
   const found = new Set();
-  // Check the exact quantized variants used by this loader. This avoids
-  // treating an old q4 cache as proof that q4f16/q8 is already present.
+  const preferred = ["q4f16", "q8", "q4"].includes(String(preferredDtype)) ? String(preferredDtype) : "";
+  // The registry check is specific to the requested dtype and avoids scanning
+  // unrelated caches that may contain large local media objects.
   if (ModelRegistry && typeof ModelRegistry.is_pipeline_cached === "function") {
-    for (const dtype of ["q4f16", "q8", "q4"]) {
+    const variants = preferred ? [preferred] : ["q4f16", "q8", "q4"];
+    for (const dtype of variants) {
       try {
         if (await ModelRegistry.is_pipeline_cached("text-generation", MODEL_ID, { dtype: dtype })) found.add(dtype);
-      } catch (error) {
-        // Keep checking the other variants; a cache API failure is not fatal.
-      }
+      } catch (_) { /* Cache inspection is advisory; pipeline() may still load or fetch. */ }
     }
   }
+  // Inspect only Transformers.js' own cache bucket, never every Cache Storage bucket.
   try {
-    if (typeof caches !== "undefined") {
-      const names = await caches.keys();
-      for (const name of names) {
-        const bucket = await caches.open(name);
-        const requests = await bucket.keys();
-        for (const request of requests) {
-          let url = String(request && request.url || "");
-          try { url = decodeURIComponent(url); } catch (_) {}
-          if (!/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) continue;
-          if (/model_q4f16|q4f16/i.test(url)) found.add("q4f16");
-          else if (/model_q8|model_int8|model_uint8|q8/i.test(url)) found.add("q8");
-          else if (/model_q4|q4/i.test(url)) found.add("q4");
-        }
+    if (typeof caches !== "undefined" && caches && typeof caches.open === "function") {
+      const bucket = await caches.open(env.cacheKey || "transformers-cache");
+      const requests = await bucket.keys();
+      for (const request of requests) {
+        let url = String(request && request.url || "");
+        try { url = decodeURIComponent(url); } catch (_) {}
+        if (!/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) continue;
+        if (/model_q4f16|q4f16/i.test(url)) found.add("q4f16");
+        else if (/model_q8|model_int8|model_uint8|q8/i.test(url)) found.add("q8");
+        else if (/model_q4|q4/i.test(url)) found.add("q4");
       }
     }
-  } catch (error) {
-    // The registry result, if available, is still useful.
-  }
+  } catch (_) { /* Registry result remains usable. */ }
   return Array.from(found);
 }
 
-async function isQwenPipelineCached() {
-  const dtypes = await getCachedQwenDtypes();
+async function isQwenPipelineCached(preferredDtype = "") {
+  const dtypes = await getCachedQwenDtypes(preferredDtype);
   return { cached: dtypes.length > 0, dtypes: dtypes };
 }
 
@@ -6411,15 +6862,31 @@ function explainQwenAllocationFailure(error, attempts) {
 
 async function loadModel(id, options = {}) {
   if (generator) {
-    send(id, "ready", { device: actualDevice, dtype: actualDtype, model: MODEL_ID, cached: true });
+    send(id, "ready", { device: actualDevice, dtype: actualDtype, activeDtype: actualDtype, model: MODEL_ID, cached: true });
     return;
   }
+  if (modelLoadPromise) {
+    await modelLoadPromise;
+    send(id, "ready", { device: actualDevice, dtype: actualDtype, activeDtype: actualDtype, model: MODEL_ID, cached: true });
+    return;
+  }
+  let cachedBeforeLoad = { dtypes: [] };
+  modelLoadPromise = (async function() {
   configureModelCache();
-  const cachedBeforeLoad = await isQwenPipelineCached();
+  const requestedDtype = String(options && options.preferredDtype || "");
+  const requestedDevice = String(options && options.preferredDevice || "");
+  if (["q4f16", "q8", "q4"].includes(requestedDtype)) {
+    cachedBeforeLoad = await isQwenPipelineCached(requestedDtype);
+    // A saved marker tells us which variant previously loaded successfully.
+    // If the browser evicted it, pipeline() will fetch it again using this dtype.
+    cachedBeforeLoad.preferredDtype = requestedDtype;
+  } else {
+    cachedBeforeLoad = await isQwenPipelineCached();
+  }
   const progress_callback = function(progress) {
     send(id, "progress", { progress: progress });
   };
-  const forceWasm = options && options.forceWasm === true;
+  const forceWasm = options && options.forceWasm === true || requestedDevice === "wasm";
   let webgpuAvailable = false;
   if (!forceWasm) {
     try {
@@ -6441,8 +6908,13 @@ async function loadModel(id, options = {}) {
   // Always choose q4f16 for WebGPU, even when the older q4 cache exists.
   // q4f16 is the materially smaller export and avoids repeating the high-memory
   // session configuration that caused the reported bad_alloc.
-  const gpuDtype = "q4f16";
-  const wasmDtype = "q8";
+  const preferredDtype = String(options && options.preferredDtype || "");
+  const gpuDtype = ["q4f16", "q4", "q8"].includes(preferredDtype)
+    ? preferredDtype
+    : "q4f16";
+  const wasmDtype = ["q8", "q4"].includes(preferredDtype)
+    ? preferredDtype
+    : "q8";
 
   if (webgpuAvailable) {
     const gpuConfigs = [gpuDtype];
@@ -6517,9 +6989,15 @@ async function loadModel(id, options = {}) {
     }
     throw new Error("Qwen could not initialize on WebGPU or CPU/WASM. AI Hub preserved the browser cache and did not delete the saved model. Attempts: " + attempts.join(" | "));
   }
-  send(id, "ready", { device: actualDevice, dtype: actualDtype, model: MODEL_ID, cached: (cachedBeforeLoad.dtypes || []).includes(actualDtype), cachedDtypes: cachedBeforeLoad.dtypes });
 }
-
+  })();
+  try {
+    await modelLoadPromise;
+  } finally {
+    modelLoadPromise = null;
+  }
+  send(id, "ready", { device: actualDevice, dtype: actualDtype, activeDtype: actualDtype, model: MODEL_ID, cached: Boolean(cachedBeforeLoad && (cachedBeforeLoad.dtypes || []).includes(actualDtype)), cachedDtypes: cachedBeforeLoad ? cachedBeforeLoad.dtypes : [] });
+}
 function tokenCount(messages) {
   const source = messages.map(function(m) { return String(m.role || "user") + "\n" + String(m.content || ""); }).join("\n");
   try { return generator.tokenizer.encode(source).length + messages.length * 4; }
@@ -6575,12 +7053,28 @@ self.onmessage = async function(event) {
   const data = event.data || {};
   const id = data.id;
   try {
+    if (data.type === "cancel") {
+      const targetId = String(data.targetId || "");
+      const criteria = activeGenerationStops.get(targetId);
+      cancelledGenerationIds.add(targetId);
+      if (criteria && typeof criteria.interrupt === "function") {
+        criteria.interrupt();
+        send(targetId, "cancelAccepted", { detail: "Qwen received a cooperative stop request. The loaded model session will be kept." });
+      } else {
+        send(targetId, "cancelled", { detail: "The generation was cancelled before its next output block." });
+      }
+      return;
+    }
     if (data.type === "cacheStatus") {
       await checkModelCache(id);
       return;
     }
     if (data.type === "load") {
-      await loadModel(id, { forceWasm: data.forceWasm === true });
+      await loadModel(id, {
+        forceWasm: data.forceWasm === true,
+        preferredDtype: String(data.preferredDtype || ""),
+        preferredDevice: String(data.preferredDevice || "")
+      });
       return;
     }
     if (data.type === "generate") {
@@ -6617,6 +7111,8 @@ self.onmessage = async function(event) {
       }
       let streamed = "";
       let output = null;
+      const interruptCriteria = typeof InterruptableStoppingCriteria === "function" ? new InterruptableStoppingCriteria() : null;
+      activeGenerationStops.set(String(id), interruptCriteria);
       let generationAttempt = 0;
       const maxInWorkerGenerationRetries = 1;
       let memoryRecoveryAttempt = 0;
@@ -6639,9 +7135,22 @@ self.onmessage = async function(event) {
             temperature: 0.65,
             top_p: 0.9,
             repetition_penalty: 1.08,
-            streamer: streamer
+            streamer: streamer,
+            stopping_criteria: interruptCriteria || undefined
           });
+          if (cancelledGenerationIds.has(String(id))) {
+            cancelledGenerationIds.delete(String(id));
+            activeGenerationStops.delete(String(id));
+            send(id, "cancelled", { modelKeptLoaded: Boolean(generator), device: actualDevice });
+            return;
+          }
         } catch (generationError) {
+          if (cancelledGenerationIds.has(String(id))) {
+            cancelledGenerationIds.delete(String(id));
+            activeGenerationStops.delete(String(id));
+            send(id, "cancelled", { modelKeptLoaded: Boolean(generator), device: actualDevice });
+            return;
+          }
           const generationMessage = String(generationError && generationError.message || generationError);
           const isMemoryFailure = /out of memory|oom|allocation failed|memory access out of bounds|cannot allocate/i.test(generationMessage);
           const isLostWebGPU = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(generationMessage);
@@ -6708,6 +7217,8 @@ self.onmessage = async function(event) {
       try { outputTokens = generator.tokenizer.encode(reply).length; }
       catch (tokenCountError) { outputTokens = Math.ceil(reply.length / 3.5); }
       const budgetReached = outputTokens >= Math.max(48, Math.floor(OUTPUT_TOKEN_BUDGET * 0.97));
+      activeGenerationStops.delete(String(id));
+      cancelledGenerationIds.delete(String(id));
       send(id, "done", {
         reply: reply,
         device: actualDevice,
@@ -6723,6 +7234,8 @@ self.onmessage = async function(event) {
       return;
     }
   } catch (error) {
+    activeGenerationStops.delete(String(id));
+    cancelledGenerationIds.delete(String(id));
     send(id, "error", { message: String(error && error.message || error) });
   }
 };`;
@@ -6734,6 +7247,7 @@ let localModelRequests = new Map();
 let localModelLoadPromise = null;
 let localModelDevice = "";
 let localModelIsReady = false;
+let activeLocalGenerationRequestId = null;
 
 function getLocalModelWorker() {
     if (localModelWorker) return localModelWorker;
@@ -6770,6 +7284,18 @@ function getLocalModelWorker() {
             if (typeof pending.onRetry === "function") pending.onRetry(data);
             return;
         }
+        if (data.type === "cancelAccepted") {
+            if (pending.touch) pending.touch();
+            if (pending.onProgress) pending.onProgress(String(data.detail || "Stopping generation while keeping Qwen loaded."));
+            return;
+        }
+        if (data.type === "cancelled") {
+            localModelIsReady = Boolean(data.modelKeptLoaded === true || localModelIsReady);
+            const cancelled = new Error("The current request was stopped. Qwen remains loaded in memory and can be reused.");
+            cancelled.name = "AbortError";
+            pending.reject(cancelled);
+            return;
+        }
         if (data.type === "cacheStatus") {
             pending.resolve({ cached: data.cached === true, cachedDtypes: Array.isArray(data.cachedDtypes) ? data.cachedDtypes : [], model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cacheKey: data.cacheKey || "transformers-cache" });
             return;
@@ -6777,7 +7303,7 @@ function getLocalModelWorker() {
         if (data.type === "ready") {
             localModelIsReady = true;
             localModelDevice = data.device || "wasm";
-            pending.resolve({ device: localModelDevice, dtype: data.dtype || "quantized", model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cached: data.cached === true, cachedDtypes: Array.isArray(data.cachedDtypes) ? data.cachedDtypes : [] });
+            pending.resolve({ device: localModelDevice, dtype: data.dtype || "quantized", activeDtype: data.activeDtype || data.dtype || "quantized", model: data.model || "onnx-community/Qwen2.5-0.5B-Instruct", cached: data.cached === true, cachedDtypes: Array.isArray(data.cachedDtypes) ? data.cachedDtypes : [] });
             return;
         }
         if (data.type === "done") {
@@ -6825,12 +7351,17 @@ function localWorkerCommand(type, payload, callbacks = {}) {
     const id = ++localModelRequestSequence;
     // A long prompt prefill on CPU/WASM can produce no text for several minutes.
     // Do not mistake that quiet period for a dead model and force a costly reload.
-    const defaultTimeoutMs = type === "load" ? 20 * 60 * 1000 : (type === "generate" ? 22 * 60 * 1000 : 3 * 60 * 1000);
+    // Local prefill can be quiet for a long time on CPU/WASM. Allow a much
+    // wider window, then request a cooperative stop before ever destroying the
+    // worker. This prevents ordinary slow generation from forcing Qwen to reload.
+    const defaultTimeoutMs = type === "load" ? 30 * 60 * 1000 : (type === "generate" ? 60 * 60 * 1000 : 5 * 60 * 1000);
     const timeoutMs = Math.max(60000, Number(callbacks.timeoutMs) || defaultTimeoutMs);
     return new Promise((resolve, reject) => {
         let watchdog = null;
         const pending = {
             type: type,
+            timeoutTriggered: false,
+            hardTimeoutTimer: null,
             onProgress: callbacks.onProgress,
             onToken: callbacks.onToken,
             onRetry: callbacks.onRetry,
@@ -6838,34 +7369,54 @@ function localWorkerCommand(type, payload, callbacks = {}) {
                 if (watchdog) clearTimeout(watchdog);
                 watchdog = setTimeout(() => {
                     const minutes = Math.round(timeoutMs / 60000);
-                    const reason = "The local model worker stopped responding for " + minutes + " minutes during " + type + ". The worker was stopped after the extended idle window. A new worker is required only because this worker no longer exists; cached weights will be reused where available.";
+                    if (type === "generate" && localModelWorker && !pending.timeoutTriggered) {
+                        pending.timeoutTriggered = true;
+                        try { localModelWorker.postMessage({ type: "cancel", targetId: id }); } catch (_) {}
+                        if (pending.onProgress) pending.onProgress("No generation activity was reported for " + minutes + " minutes. Asking Qwen to stop cooperatively while keeping the loaded model; the worker will only be rebuilt if it cannot acknowledge the stop.");
+                        pending.hardTimeoutTimer = setTimeout(() => {
+                            if (!localModelRequests.has(id)) return;
+                            const reason = "Qwen did not acknowledge a cooperative stop after the extended generation window. The worker appears unresponsive and must be rebuilt; cached model files remain preserved.";
+                            pending.reject(new Error(reason));
+                            const failedWorker = localModelWorker;
+                            if (failedWorker) { try { failedWorker.terminate(); } catch (_) {} }
+                            localModelWorker = null;
+                            localModelIsReady = false;
+                            localModelLoadPromise = null;
+                            activeLocalGenerationRequestId = null;
+                            if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
+                            Array.from(localModelRequests.values()).forEach(other => other.reject(new Error("The local model worker was rebuilt after it failed to acknowledge cancellation.")));
+                        }, 15000);
+                        return;
+                    }
+                    const reason = "The local model worker stopped responding for " + minutes + " minutes during " + type + ". Cached weights remain preserved.";
                     pending.reject(new Error(reason));
-                    const failedWorker = localModelWorker;
-                    if (failedWorker) {
-                        try { failedWorker.terminate(); } catch (_) {}
+                    if (type === "load") {
+                        const failedWorker = localModelWorker;
+                        if (failedWorker) { try { failedWorker.terminate(); } catch (_) {} }
+                        localModelWorker = null;
+                        localModelIsReady = false;
+                        localModelLoadPromise = null;
+                        if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
                     }
-                    localModelWorker = null;
-                    localModelIsReady = false;
-                    localModelLoadPromise = null;
-                    if (localModelWorkerUrl) {
-                        try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {}
-                        localModelWorkerUrl = "";
-                    }
-                    Array.from(localModelRequests.values()).forEach(other => other.reject(new Error("The local model worker was restarted after another request timed out.")));
                 }, timeoutMs);
             },
             resolve: value => {
                 if (watchdog) clearTimeout(watchdog);
+                if (pending.hardTimeoutTimer) clearTimeout(pending.hardTimeoutTimer);
                 localModelRequests.delete(id);
+                if (type === "generate" && activeLocalGenerationRequestId === id) activeLocalGenerationRequestId = null;
                 resolve(value);
             },
             reject: error => {
                 if (watchdog) clearTimeout(watchdog);
+                if (pending.hardTimeoutTimer) clearTimeout(pending.hardTimeoutTimer);
                 localModelRequests.delete(id);
+                if (type === "generate" && activeLocalGenerationRequestId === id) activeLocalGenerationRequestId = null;
                 reject(error);
             }
         };
         localModelRequests.set(id, pending);
+        if (type === "generate") activeLocalGenerationRequestId = id;
         pending.touch();
         try {
             worker.postMessage(Object.assign({ id: id, type: type }, payload || {}));
@@ -6892,6 +7443,8 @@ function getLocalModelSavedMarker() {
 function setLocalModelSavedMarker(cacheReport, storageReport) {
     const marker = {
         model: "onnx-community/Qwen2.5-0.5B-Instruct",
+        dtype: String((cacheReport && cacheReport.activeDtype) || (cacheReport && Array.isArray(cacheReport.cachedDtypes) && cacheReport.cachedDtypes[0]) || (localModelDevice === "webgpu" ? "q4f16" : "q8")),
+        device: String((cacheReport && cacheReport.activeDevice) || localModelDevice || ""),
         cacheKey: String(cacheReport && cacheReport.cacheKey || LOCAL_MODEL_CACHE_NAME),
         savedAt: new Date().toISOString(),
         persistentStorageGranted: Boolean(storageReport && storageReport.persisted),
@@ -6933,28 +7486,24 @@ async function requestPersistentModelStorage() {
 }
 
 async function inspectLocalModelBrowserCache() {
-    if (typeof caches === "undefined" || !caches || typeof caches.keys !== "function") {
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") {
         return { supported: false, cacheFound: false, entries: 0, modelEntries: 0, pipelineCached: false };
     }
     try {
-        const names = await caches.keys();
-        let entries = 0;
+        const cacheName = LOCAL_MODEL_CACHE_NAME;
+        const cache = await caches.open(cacheName);
+        const requests = await cache.keys();
         let modelEntries = 0;
         const matchedUrls = [];
-        for (const name of names) {
-            const cache = await caches.open(name);
-            const requests = await cache.keys();
-            entries += requests.length;
-            for (const request of requests) {
-                let url = String(request && request.url || "");
-                try { url = decodeURIComponent(url); } catch (_) {}
-                if (/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) {
-                    modelEntries++;
-                    if (matchedUrls.length < 8) matchedUrls.push(url);
-                }
+        for (const request of requests) {
+            let url = String(request && request.url || "");
+            try { url = decodeURIComponent(url); } catch (_) {}
+            if (/Qwen2\.5-0\.5B-Instruct|onnx-community.*Qwen2/i.test(url)) {
+                modelEntries++;
+                if (matchedUrls.length < 8) matchedUrls.push(url);
             }
         }
-        return { supported: true, cacheFound: names.length > 0, entries: entries, modelEntries: modelEntries, cacheNames: names, matchedUrls: matchedUrls };
+        return { supported: true, cacheFound: requests.length > 0, entries: requests.length, modelEntries: modelEntries, cacheNames: [cacheName], matchedUrls: matchedUrls };
     } catch (error) {
         return { supported: true, cacheFound: false, entries: 0, modelEntries: 0, pipelineCached: false, error: String(error && error.message || error) };
     }
@@ -7023,7 +7572,7 @@ async function saveLoadedLocalModelOnDevice() {
         localModelStorageReport = await requestPersistentModelStorage();
         const cacheReport = await verifyLocalModelCache();
         updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-        loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
+        loadLocalModelBtn.textContent = "My AI Cached · Auto-load";
         if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
             setLocalModelSavedMarker(cacheReport, localModelStorageReport);
             if (localModelStorageReport.persisted) {
@@ -7044,12 +7593,17 @@ async function saveLoadedLocalModelOnDevice() {
 }
 
 async function ensureLocalModelLoaded(onProgress = null, options = {}) {
-    if (localModelIsReady) return { device: localModelDevice, model: "onnx-community/Qwen2.5-0.5B-Instruct" };
+    if (localModelIsReady && localModelWorker) {
+        const saved = getLocalModelSavedMarker();
+        return { device: localModelDevice, dtype: String(saved && saved.dtype || "loaded"), model: "onnx-community/Qwen2.5-0.5B-Instruct", cached: true, reusedSession: true };
+    }
     if (localModelLoadPromise) return localModelLoadPromise;
+
     loadLocalModelBtn.disabled = true;
     loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI with CPU/WASM…" : "Loading Local AI…";
-    localModelLoadPromise = (async () => {
+    const loadTask = (async () => {
         await prepareLocalModelStorage();
+        const savedMarker = getLocalModelSavedMarker();
         const loadCallbacks = {
             onProgress: detail => {
                 loadLocalModelBtn.textContent = options.forceWasm ? "Recovering My AI…" : "Loading…";
@@ -7058,49 +7612,58 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
             }
         };
         try {
-            return await localWorkerCommand("load", { forceWasm: options.forceWasm === true }, loadCallbacks);
+            // Reuse the saved export. Upgrade the old larger q4 package once to
+            // q4f16 on WebGPU or q8 on WASM; the resulting variant is then saved
+            // in the same persistent Transformers.js cache for later sessions.
+            const savedDevice = String(options.preferredDevice || (savedMarker && savedMarker.device) || "");
+            const savedDtype = String(options.preferredDtype || (savedMarker && savedMarker.dtype) || "");
+            const preferredDtype = !options.preferredDtype && savedDtype === "q4"
+                ? (savedDevice === "wasm" ? "q8" : "q4f16")
+                : savedDtype;
+            return await localWorkerCommand("load", {
+                forceWasm: options.forceWasm === true || (!options.forceWasm && savedDevice === "wasm"),
+                preferredDtype: preferredDtype,
+                preferredDevice: savedDevice
+            }, loadCallbacks);
         } catch (firstError) {
             const message = String(firstError && firstError.message || firstError || "");
             const retryableLoadError = /failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|timed out|worker stopped unexpectedly|stopped reporting progress or generating text|worker was restarted after another request timed out/i.test(message);
             if (options.forceWasm === true || activeRequestStopRequested || !retryableLoadError) throw firstError;
-            const retryNote = "Qwen loading encountered a temporary error. Rebuilding the worker and retrying once with CPU/WASM. " + message;
+            const retryNote = "Qwen loading encountered a temporary error. Retrying once with CPU/WASM without deleting cached files. " + message;
             if (isSending && !activeRequestStopRequested) playRetrySound();
             if (onProgress) onProgress(retryNote);
             loadLocalModelBtn.textContent = "Retrying My AI load…";
-            const failedWorker = localModelWorker;
-            localModelWorker = null;
-            localModelIsReady = false;
-            localModelDevice = "";
-            if (failedWorker) { try { failedWorker.terminate(); } catch (_) {} }
-            if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
-            const retryError = new Error("The local model worker was restarted for its one automatic load retry.");
-            Array.from(localModelRequests.values()).forEach(pending => pending.reject(retryError));
-            localModelRequests.clear();
-            await new Promise(resolve => setTimeout(resolve, 700));
-            return await localWorkerCommand("load", { forceWasm: true }, loadCallbacks);
+            // Reuse the worker whenever it still exists. If its error event
+            // already fired, getLocalModelWorker() creates a replacement.
+            await new Promise(resolve => setTimeout(resolve, 500));
+            return await localWorkerCommand("load", { forceWasm: true, preferredDtype: "q8", preferredDevice: "wasm" }, loadCallbacks);
         }
-    })().then(result => {
-        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + result.device.toUpperCase() + " · " + String(result.dtype || "quantized");
-        loadLocalModelBtn.textContent = "Save My AI on Device";
+    })();
+
+    localModelLoadPromise = loadTask;
+    try {
+        const result = await loadTask;
+        localModelIsReady = Boolean(localModelWorker);
+        localModelDevice = result.device || localModelDevice || "wasm";
+        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + localModelDevice.toUpperCase() + " · " + String(result.dtype || "quantized");
+        loadLocalModelBtn.textContent = "My AI Cached · Auto-load";
         setStatus("Local model ready", "text-green-400");
-        verifyLocalModelCache().then(cacheReport => {
-            updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-            if (cacheReport.pipelineCached || cacheReport.modelEntries > 0) {
-                setLocalModelSavedMarker(cacheReport, localModelStorageReport);
-                if (loadLocalModelBtn) loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
-            }
-        }).catch(() => {});
+        if (result && result.dtype) {
+            const verified = { pipelineCached: true, cacheKey: LOCAL_MODEL_CACHE_NAME, activeDtype: result.dtype, activeDevice: result.device || localModelDevice, cachedDtypes: [result.dtype], modelEntries: 1 };
+            setLocalModelSavedMarker(verified, localModelStorageReport);
+            updateLocalModelStorageLabel(localModelStorageReport, verified);
+        }
         recordRuntimeEvent("local_model_loaded", { model: result.model || LOCAL_MODEL_LABEL, device: result.device, cached: Boolean(result.cached), contextTokens: getEffectiveLocalContextBudget().inputTokens }, true);
         return result;
-    }).catch(error => {
-        localModelLoadPromise = null;
-        loadLocalModelBtn.textContent = "Retry Load Local AI";
+    } catch (error) {
+        localModelIsReady = false;
         activeModelLabel.textContent = "Local model not loaded";
+        loadLocalModelBtn.textContent = "Retry My AI Restore";
         throw error;
-    }).finally(() => {
+    } finally {
+        if (localModelLoadPromise === loadTask) localModelLoadPromise = null;
         loadLocalModelBtn.disabled = false;
-    });
-    return localModelLoadPromise;
+    }
 }
 
 loadLocalModelBtn.addEventListener("click", async () => {
@@ -7156,24 +7719,28 @@ async function restoreCachedLocalModelOnStartup() {
             // For non-memory startup failures, one clean worker retry can recover
             // from a stale WebGPU context. The worker itself chooses q8 for WASM.
             console.warn("First automatic Qwen restore attempt failed; retrying with the CPU/WASM backend:", firstError);
-            if (localModelWorker) {
-                try { localModelWorker.terminate(); } catch (_) {}
-                localModelWorker = null;
+            if (localModelIsReady && localModelWorker) {
+                // A cache-status or nonfatal startup check must never destroy a
+                // working inference session. Reuse the already-loaded pipeline.
+                restored = { device: localModelDevice || "wasm", dtype: getLocalModelSavedMarker() && getLocalModelSavedMarker().dtype || "quantized", model: "onnx-community/Qwen2.5-0.5B-Instruct", cached: true };
+            } else {
+                // Retry in the existing worker. A worker rebuild is necessary
+                // only if the browser already reported that the worker crashed.
+                restored = await ensureLocalModelLoaded(detail => {
+                    activeModelLabel.textContent = "Automatic CPU/WASM recovery · " + detail;
+                }, { forceWasm: true });
             }
-            localModelIsReady = false;
-            localModelDevice = "";
-            localModelLoadPromise = null;
-            if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
-            restored = await ensureLocalModelLoaded(detail => {
-                activeModelLabel.textContent = "Automatic load retry · " + detail;
-            }, { forceWasm: true });
         }
         activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · " + String(restored.dtype || "quantized") + " · restored";
-        loadLocalModelBtn.textContent = "My AI Saved · Restore Automatically";
+        loadLocalModelBtn.textContent = "My AI Cached · Auto-load";
         localModelStorageReport = await requestPersistentModelStorage();
-        const verified = await verifyLocalModelCache();
-        updateLocalModelStorageLabel(localModelStorageReport, verified);
-        if (verified.pipelineCached || verified.modelEntries > 0) setLocalModelSavedMarker(verified, localModelStorageReport);
+        const markerAfterLoad = getLocalModelSavedMarker();
+        updateLocalModelStorageLabel(localModelStorageReport, {
+            pipelineCached: Boolean(markerAfterLoad),
+            modelEntries: markerAfterLoad ? 1 : 0,
+            cacheKey: LOCAL_MODEL_CACHE_NAME,
+            cachedDtypes: markerAfterLoad ? [markerAfterLoad.dtype] : []
+        });
         setStatus("My AI ready automatically", "text-green-400");
         recordRuntimeEvent("local_model_auto_ready", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", savedOnceMarker: Boolean(savedMarker), cachedBeforeLoad: restored.cached === true, firstUseDownload: !savedMarker && !(cacheReport && (cacheReport.pipelineCached || cacheReport.modelEntries > 0)) }, true);
     } catch (error) {
@@ -7195,6 +7762,7 @@ function isRetryableLocalWorkerFailure(error) {
 
 async function runLocalModel(promptMessages, callbacks = {}) {
     await ensureLocalModelLoaded(callbacks.onProgress || null);
+    throwIfActiveRequestStopped();
     const lastUser = [...(promptMessages || [])].reverse().find(message => message && message.role === "user");
     const taskText = String(callbacks.taskText || (lastUser && lastUser.content) || "");
     const budget = getEffectiveLocalContextBudget(taskText);
@@ -7788,20 +8356,21 @@ function markActiveRequestAccepted(source) {
 }
 
 function terminateLocalModelWorkerForStop() {
-    const activeLocalCommand = Array.from(localModelRequests.values()).some(pending => pending && (pending.type === "generate" || pending.type === "load"));
-    if (!activeLocalCommand) return false;
-    const stopError = new Error("The request was stopped by the user.");
-    stopError.name = "AbortError";
-    const worker = localModelWorker;
-    localModelWorker = null;
-    localModelIsReady = false;
-    localModelDevice = "";
-    localModelLoadPromise = null;
-    if (worker) { try { worker.terminate(); } catch (_) {} }
-    if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
-    Array.from(localModelRequests.values()).forEach(pending => pending.reject(stopError));
-    localModelRequests.clear();
-    return true;
+    // Despite the legacy name, normal Stop no longer terminates the model worker.
+    // Transformers.js exposes an interruptable stopping criterion; using it
+    // cancels at the next generation step while preserving the loaded pipeline.
+    if (activeLocalGenerationRequestId && localModelWorker) {
+        try {
+            localModelWorker.postMessage({ type: "cancel", targetId: activeLocalGenerationRequestId });
+            return true;
+        } catch (error) {
+            console.warn("Could not send cooperative Qwen cancellation:", error);
+        }
+    }
+    // If the model is currently loading, let that load finish and retain the
+    // ready session. runLocalModel checks the stop flag before generation.
+    const loadInProgress = Array.from(localModelRequests.values()).some(pending => pending && pending.type === "load");
+    return loadInProgress;
 }
 
 function stopActiveRequest() {
@@ -7859,11 +8428,12 @@ async function handleSend() {
 
 async function handleSendOnce() {
     if (isSending) return;
+    const resumeJob = pendingRequestResumeJob;
 
     const text = userInput.value.trim();
     const attachmentsToSend = attachmentQueue.filter(item => item.status === "ready" && item.id);
     const fastMode = Boolean(fastReplyToggle && fastReplyToggle.checked);
-    const instantSocialCandidate = attachmentQueue.length === 0 && !attachmentUploading && !attachmentsToSend.length && (fastMode || isPersonalAI(modelSelect.value)) && Boolean(getInstantSocialReply(text));
+    const instantSocialCandidate = !resumeJob && attachmentQueue.length === 0 && !attachmentUploading && !attachmentsToSend.length && (fastMode || isPersonalAI(modelSelect.value)) && Boolean(getInstantSocialReply(text));
     if (!text && !attachmentsToSend.length) return;
     // A real user request takes priority over background cache restoration.
     // The idle scheduler pauses during requests and resumes afterward; do not
@@ -7927,10 +8497,12 @@ async function handleSendOnce() {
         showFailoverNotification("The Topic AI folders have not loaded yet. Check the connection to Apps Script and try again.", "error");
         return;
     }
-    currentRequestSpecialistAssignments = getIsMainAIAutoMode()
-        ? inferClientTopicAssignments(text, fastMode ? 1 : 3)
-        : [{ agentId: getSelectedTopicAgent().id, agentName: getSelectedTopicAgent().name, subtask: "Answer the full request as this selected specialist.", focus: getSelectedTopicAgent().description || "Specialist answer", searchQuery: text.slice(0, 220) }];
-    currentRequestSpecialistResults = [];
+    currentRequestSpecialistAssignments = resumeJob && Array.isArray(resumeJob.specialistAssignments) && resumeJob.specialistAssignments.length
+        ? resumeJob.specialistAssignments.slice(0, 3)
+        : (getIsMainAIAutoMode()
+            ? inferClientTopicAssignments(text, fastMode ? 1 : 3)
+            : [{ agentId: getSelectedTopicAgent().id, agentName: getSelectedTopicAgent().name, subtask: "Answer the full request as this selected specialist.", focus: getSelectedTopicAgent().description || "Specialist answer", searchQuery: text.slice(0, 220) }]);
+    currentRequestSpecialistResults = resumeJob && Array.isArray(resumeJob.specialistResults) ? resumeJob.specialistResults.slice(0, 3) : [];
     if (fastMode && attachmentsToSend.length) {
         showFailoverNotification("Fast Reply only handles text. Remove the attachments or turn Fast Reply off to use the full local media and document workflow.", "warning");
         return;
@@ -7958,6 +8530,7 @@ async function handleSendOnce() {
         return;
     }
 
+    if (resumeJob) pendingRequestResumeJob = null;
     isSending = true;
     activeRequestAbortController = typeof AbortController === "function" ? new AbortController() : null;
     activeRequestAccepted = false;
@@ -7975,7 +8548,10 @@ async function handleSendOnce() {
     const userMessageMetadata = { attachments: attachmentsToSend.map(item => ({
         name: item.name, kind: item.kind, previewUrl: item.previewUrl
     })) };
-    appendMessage("user", visibleUserText, userMessageMetadata);
+    const existingLastUserMessage = resumeJob && getActiveChatRecord() && Array.isArray(getActiveChatRecord().messages)
+        ? [...getActiveChatRecord().messages].reverse().find(item => item && item.role === "user") : null;
+    const alreadyStoredForResume = Boolean(resumeJob && resumeJob.chatId === activeChatId && existingLastUserMessage && String(existingLastUserMessage.content || "").startsWith(visibleUserText));
+    if (!alreadyStoredForResume) appendMessage("user", visibleUserText, userMessageMetadata);
     const userMessageRecord = {
         role: "user",
         content: memoryUserText,
@@ -7983,13 +8559,32 @@ async function handleSendOnce() {
         contextContent: memoryUserText,
         metadata: userMessageMetadata
     };
-    messages.push(userMessageRecord);
-    if (messages.length > 100) messages = messages.slice(-100);
-    addMessageToCurrentChat(userMessageRecord);
+    if (!alreadyStoredForResume) {
+        messages.push(userMessageRecord);
+        if (messages.length > 100) messages = messages.slice(-100);
+        addMessageToCurrentChat(userMessageRecord);
+    }
 
     const selectedModel = modelSelect.value;
     savePendingRequestDraft(visibleUserText, selectedModel, attachmentNames);
-    recordRuntimeEvent("message_started", { model: selectedModel, topicAgent: (getSelectedTopicAgent() || {}).name || "unknown", smartSearch: smartModeToggle.checked, fastReply: fastMode, attachmentCount: attachmentsToSend.length }, !instantSocialCandidate);
+    recordRuntimeEvent("message_started", { model: selectedModel, topicAgent: (getSelectedTopicAgent() || {}).name || "unknown", smartSearch: smartModeToggle.checked, fastReply: fastMode, attachmentCount: attachmentsToSend.length, resumedFromCheckpoint: Boolean(resumeJob) }, !instantSocialCandidate);
+    try {
+    await beginRequestJobCheckpoint({
+        chatId: activeChatId,
+        text: visibleUserText,
+        model: selectedModel,
+        topicAgentId: getActiveTopicAgentId(),
+        routingMode: getIsMainAIAutoMode() ? "main-ai-auto" : "manual-topic",
+        fastMode: fastMode,
+        smartMode: smartModeToggle.checked,
+        manualSearch: searchToggle.checked,
+        attachments: attachmentsToSend.map(item => ({ id: String(item.id || ""), name: String(item.name || "Attachment"), kind: String(item.kind || "document") }))
+    }, resumeJob);
+    } catch (checkpointError) {
+        activeRequestJobRecord = null;
+        console.warn("Local request checkpoint could not be created; continuing without crash recovery for this request:", checkpointError);
+        showFailoverNotification("This request can still proceed, but local recovery could not be saved. Check browser site-storage space before sending another long request. Details: " + String(checkpointError && checkpointError.message || checkpointError), "warning");
+    }
     const manualSearchRequested = searchToggle.checked && !fastMode;
     const smartMode = smartModeToggle.checked && !fastMode;
     const personalMode = "general";
@@ -8019,11 +8614,17 @@ async function handleSendOnce() {
         lastProgressStageTitle = String(title || "Working");
         lastProgressStageAt = now;
         requestProgress.update(title, detail);
+        persistActiveRequestCheckpoint({
+            stage: lastProgressStageTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80),
+            progressTitle: lastProgressStageTitle.slice(0, 180),
+            progressDetail: String(detail || "").slice(0, 900),
+            lastProgressAt: new Date().toISOString()
+        });
     };
     let clientMediaReports = {};
-    let mediaMemoryContext = "";
-    let currentAttachmentContext = "";
-    let attachmentInfo = [];
+    let mediaMemoryContext = String(resumeJob && resumeJob.mediaMemoryContextSnapshot || "");
+    let currentAttachmentContext = String(resumeJob && resumeJob.attachmentContextSnapshot || "");
+    let attachmentInfo = Array.isArray(resumeJob && resumeJob.attachmentInfo) ? resumeJob.attachmentInfo.slice(0, 4) : [];
     const deepResearchRequested = (deepWorkEnabled || isLikelyDeepResearchRequest(text)) && attachmentsToSend.length === 0;
     if ((deepWorkEnabled || isLikelyDeepResearchRequest(text)) && attachmentsToSend.length) {
         showFailoverNotification("File attachments are currently handled in standard chat. Deep Research will not start for this message.", "warning");
@@ -8039,21 +8640,21 @@ async function handleSendOnce() {
         showFailoverNotification("This build keeps chat inference local by default. Use Training for research collection that can continue in Apps Script after this tab closes; this question will be answered in the selected model.", "warning");
     }
 
-    let smartMemoryContext = "";
+    let smartMemoryContext = String(resumeJob && resumeJob.smartMemoryContextSnapshot || "");
     let smartMemorySearched = false;
-    let smartPlan = null;
-    let processorPlan = null;
+    let smartPlan = resumeJob && resumeJob.smartSearchPlan ? resumeJob.smartSearchPlan : null;
+    let processorPlan = resumeJob && resumeJob.processorPlan ? resumeJob.processorPlan : null;
     let processorPlanWarning = "";
-    let attachmentsForProcessing = attachmentsToSend.slice();
-    let smartWebContext = "";
-    let smartSearchSource = "";
+    let attachmentsForProcessing = (resumeJob && resumeJob.attachmentContextSnapshot && !attachmentsToSend.length) ? [] : attachmentsToSend.slice();
+    let smartWebContext = String(resumeJob && resumeJob.webContextSnapshot || "");
+    let smartSearchSource = String(resumeJob && resumeJob.searchSource || "");
     let smartSearchWarning = "";
-    let smartWebKnowledgeKey = "";
-    let smartWebSearchQuery = "";
+    let smartWebKnowledgeKey = String(resumeJob && resumeJob.smartWebKnowledgeKey || "");
+    let smartWebSearchQuery = String(resumeJob && resumeJob.webSearchQuery || "");
     // Full local chat history is searched only when Smart Search identifies a
     // personal/history reference or an ambiguous follow-up. This avoids scanning
     // every saved chat for ordinary questions.
-    let localChatHistoryContext = "";
+    let localChatHistoryContext = String(resumeJob && resumeJob.localChatHistoryContextSnapshot || "");
     let passiveWorkTask = null;
     let passiveWorkTaskId = "";
     window.__aiHubAdditionalPassiveTasks = [];
@@ -8121,6 +8722,20 @@ async function handleSendOnce() {
             // no saved chat, Personal Memory, or source-file contents are sent.
             updateRequestProgress("Processor: assessing the task and device capacity", "Checking what work is necessary, which source files matter, and how much input/output the local model can safely handle.");
             try {
+                if (resumeJob && resumeJob.processorPlan) {
+                    processorPlan = resumeJob.processorPlan;
+                    smartPlan = resumeJob.smartSearchPlan || processorPlan.smartSearch || null;
+                    if (Array.isArray(resumeJob.specialistAssignments) && resumeJob.specialistAssignments.length) {
+                        currentRequestSpecialistAssignments = resumeJob.specialistAssignments.slice(0, 3);
+                    }
+                    attachmentsForProcessing = (resumeJob.attachmentContextSnapshot && !attachmentsToSend.length)
+                        ? []
+                        : selectAttachmentsFromProcessorPlan(attachmentsToSend, processorPlan, text);
+                    (Array.isArray(processorPlan.workAreas) ? processorPlan.workAreas : []).forEach(area => {
+                        requestProgress.addArea("Processor: " + String(area.title || "Work area"), String(area.action || ""));
+                    });
+                    updateRequestProgress("Processor: restored saved task plan", "Reusing the saved processor plan and specialist assignments rather than paying for another planning request.");
+                } else {
                 const deviceBudget = getEffectiveLocalContextBudget(text);
                 // Refresh the available browser-heap snapshot immediately before
                 // asking the external processor to pick a media-quality tier.
@@ -8160,6 +8775,7 @@ async function handleSendOnce() {
                 }
                 processorPlan = processorResult.processorPlan;
                 processorPlan.sourceProvider = String(processorResult.provider || processorPlan.sourceProvider || "Unknown planner");
+                await persistActiveRequestCheckpoint({ stage: "processor-plan-ready", processorPlan: processorPlan, completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "processor-plan"])) }, { immediate: true });
                 const plannedSpecialists = Array.isArray(processorPlan.specialistAssignments) ? processorPlan.specialistAssignments : [];
                 if (getIsMainAIAutoMode()) {
                     const personalHistoryRequest = /\b(remember|what did we decide|where did we leave off|previous chat|last chat|last conversation|earlier we|my project|our project|my ai hub|in my app|in my code)\b/i.test(text);
@@ -8171,6 +8787,12 @@ async function handleSendOnce() {
                     currentRequestSpecialistAssignments = manualAgent ? [{ agentId: manualAgent.id, agentName: manualAgent.name, subtask: "Answer the full request as this selected specialist.", focus: manualAgent.description || "Specialist answer", searchQuery: text.slice(0, 220) }] : inferClientTopicAssignments(text, 1);
                 }
                 smartPlan = processorPlan.smartSearch || null;
+                await persistActiveRequestCheckpoint({
+                    stage: "specialists-assigned",
+                    specialistAssignments: currentRequestSpecialistAssignments,
+                    smartSearchPlan: smartPlan || null,
+                    completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "processor-plan", "specialist-assignments"]))
+                }, { immediate: true });
                 attachmentsForProcessing = selectAttachmentsFromProcessorPlan(attachmentsToSend, processorPlan, text);
                 (Array.isArray(processorPlan.workAreas) ? processorPlan.workAreas : []).forEach(area => {
                     requestProgress.addArea("Processor: " + String(area.title || "Work area"), String(area.action || ""));
@@ -8200,6 +8822,7 @@ async function handleSendOnce() {
                     maxOutputTokens: Number(processorPlan.tokenBudget && processorPlan.tokenBudget.maxOutputTokens || 0),
                     webSearchNeeded: Boolean(processorPlan.smartSearch && processorPlan.smartSearch.needsWebSearch)
                 }, true);
+                }
             } catch (processorError) {
                 throwIfActiveRequestStopped();
                 processorPlanWarning = "External processor planning was unavailable: " + String(processorError && processorError.message || processorError) + ". The built-in local processor and Smart Search rules will continue.";
@@ -8218,6 +8841,7 @@ async function handleSendOnce() {
                 const analysisResult = await analyzeQueuedMediaLocally(attachmentsForProcessing, requestProgress, text, processorPlan && processorPlan.mediaQuality);
                 clientMediaReports = analysisResult.reports;
                 mediaMemoryContext = analysisResult.mediaMemoryContext || "";
+                await persistActiveRequestCheckpoint({ stage: "attachments-analyzed", attachmentInfo: (analysisResult.attachmentInfo || []).slice(0, 4), mediaReportNames: Object.keys(clientMediaReports).slice(0, 4), completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "attachments-analyzed"])) }, { immediate: true });
                 recordRuntimeEvent("attachment_analysis_complete", { attachmentCount: attachmentsToSend.length, reportCount: Object.keys(clientMediaReports).length, mediaMemoryContextCharacters: mediaMemoryContext.length }, true);
                 updateRequestProgress("Preparing translated evidence for the selected AI model", Object.keys(clientMediaReports).length + " locally analyzed and translated media report(s) are ready. Original media stays in IndexedDB; only bounded text summaries are passed to the selected model.");
             } else if (requestReferencesPreviousMedia(text)) {
@@ -8227,7 +8851,8 @@ async function handleSendOnce() {
                 updateRequestProgress("Previous media memory checked", retrieval.records.length
                     ? "Selected " + retrieval.records.length + " relevant record(s): " + retrieval.records.map(item => item.name).join(", ") + "."
                     : "No matching previous media report was found.");
-            } else {
+                await persistActiveRequestCheckpoint({ mediaMemoryContextSnapshot: String(mediaMemoryContext || "").slice(0, 18000), completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "media-memory-ready"])) }, { immediate: true });
+            } else if (!mediaMemoryContext) {
                 mediaMemoryContext = "";
             }
 
@@ -8244,6 +8869,13 @@ async function handleSendOnce() {
                 });
                 currentAttachmentContext = attachmentBuild.context;
                 attachmentInfo = attachmentBuild.receipts;
+                await persistActiveRequestCheckpoint({
+                    stage: "attachment-context-ready",
+                    attachmentContextSnapshot: String(currentAttachmentContext || "").slice(0, 65000),
+                    mediaMemoryContextSnapshot: String(mediaMemoryContext || "").slice(0, 18000),
+                    attachmentInfo: (attachmentInfo || []).slice(0, 4),
+                    completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "attachment-context-ready"]))
+                }, { immediate: true });
             }
 
             // The external Processor has already selected the likely sources.
@@ -8258,16 +8890,21 @@ async function handleSendOnce() {
                 const assignmentsForContext = (Array.isArray(currentRequestSpecialistAssignments) && currentRequestSpecialistAssignments.length
                     ? currentRequestSpecialistAssignments : inferClientTopicAssignments(text, 1)).slice(0, 3);
                 const primaryAssignment = assignmentsForContext[0];
-                const primaryContextRequest = await apiRequest({
-                    action: "localModelContext",
-                    messages: messages,
-                    topicAgentId: primaryAssignment.agentId,
-                    personalMode: personalMode,
-                    smartMemoryContext: smartMemoryContext,
-                    smartPlan: smartPlan,
-                    manualSearchEnabled: manualSearchRequested,
-                    smartSearchEnabled: smartMode
-                });
+                const savedContextSnapshots = resumeJob && resumeJob.specialistDriveContextSnapshots && typeof resumeJob.specialistDriveContextSnapshots === "object"
+                    ? resumeJob.specialistDriveContextSnapshots : {};
+                const savedPrimaryContext = savedContextSnapshots[primaryAssignment.agentId];
+                const primaryContextRequest = savedPrimaryContext
+                    ? Object.assign({ ok: true }, savedPrimaryContext)
+                    : await apiRequest({
+                        action: "localModelContext",
+                        messages: messages,
+                        topicAgentId: primaryAssignment.agentId,
+                        personalMode: personalMode,
+                        smartMemoryContext: smartMemoryContext,
+                        smartPlan: smartPlan,
+                        manualSearchEnabled: manualSearchRequested,
+                        smartSearchEnabled: smartMode
+                    });
                 if (!primaryContextRequest || primaryContextRequest.ok !== true) throw new Error(primaryContextRequest && primaryContextRequest.error ? primaryContextRequest.error : "Primary specialist Drive retrieval failed.");
                 driveData = primaryContextRequest;
                 specialistDriveDataById[primaryAssignment.agentId] = primaryContextRequest;
@@ -8283,16 +8920,19 @@ async function handleSendOnce() {
                     updateRequestProgress("Main AI: retrieving specialist knowledge", "The Main AI selected " + assignmentsForContext.map(item => item.agentName).join(" + ") + ". Their Drive knowledge trees are being searched independently.");
                     const additionalContexts = await Promise.all(assignmentsForContext.slice(1).map(async assignment => {
                         try {
-                            const result = await apiRequest({
-                                action: "localModelContext",
-                                messages: messages,
-                                topicAgentId: assignment.agentId,
-                                personalMode: personalMode,
-                                smartMemoryContext: (smartMemoryContext || (smartPlan && smartPlan.needsPersonalMemory ? " " : "")),
-                                smartPlan: smartPlan,
-                                manualSearchEnabled: manualSearchRequested,
-                                smartSearchEnabled: smartMode
-                            });
+                            const savedAdditional = savedContextSnapshots[assignment.agentId];
+                            const result = savedAdditional
+                                ? Object.assign({ ok: true }, savedAdditional)
+                                : await apiRequest({
+                                    action: "localModelContext",
+                                    messages: messages,
+                                    topicAgentId: assignment.agentId,
+                                    personalMode: personalMode,
+                                    smartMemoryContext: (smartMemoryContext || (smartPlan && smartPlan.needsPersonalMemory ? " " : "")),
+                                    smartPlan: smartPlan,
+                                    manualSearchEnabled: manualSearchRequested,
+                                    smartSearchEnabled: smartMode
+                                });
                             if (!result || result.ok !== true) throw new Error(result && result.error || "Specialist retrieval returned no context.");
                             specialistDriveDataById[assignment.agentId] = result;
                             return { ok: true, assignment: assignment, data: result };
@@ -8346,6 +8986,14 @@ async function handleSendOnce() {
                     smartRoute: { route: fallbackRoute, reason: reason }
                 };
                 specialistDriveDataById[getRequestPrimaryTopicAgentId()] = driveData;
+            }
+            const driveContextSnapshotsForCheckpoint = {};
+            Object.keys(specialistDriveDataById || {}).forEach(agentId => {
+                const snapshot = makeRequestDriveContextSnapshot(specialistDriveDataById[agentId]);
+                if (snapshot) driveContextSnapshotsForCheckpoint[agentId] = snapshot;
+            });
+            if (Object.keys(driveContextSnapshotsForCheckpoint).length) {
+                persistActiveRequestCheckpoint({ specialistDriveContextSnapshots: driveContextSnapshotsForCheckpoint }, { immediate: true });
             }
             if (smartWebKnowledgeKey && Array.isArray(driveData.trainingMatches) && !driveData.trainingMatches.some(item => String(item && item.key || "") === smartWebKnowledgeKey)) {
                 driveData.trainingMatches.unshift({ key: smartWebKnowledgeKey, title: "Web research: " + text, topic: text, summary: smartWebContext.slice(0, 900) });
@@ -8404,7 +9052,8 @@ async function handleSendOnce() {
                 updateRequestProgress("Fast Reply: checking My AI's general knowledge", "No stored match was found. My AI will try only stable, everyday knowledge already in its model; it will report uncertainty rather than start deeper research.");
             }
         } else {
-            const useWebSearchNow = explicitlyRequestedPublicSearch || (!driveRouteIsPersonal && (autoSearchRequested || requestLooksLikeWebResearch(text)));
+            const hasSavedWebEvidence = Boolean(resumeJob && String(resumeJob.webContextSnapshot || "").trim());
+            const useWebSearchNow = !hasSavedWebEvidence && (explicitlyRequestedPublicSearch || (!driveRouteIsPersonal && (autoSearchRequested || requestLooksLikeWebResearch(text))));
             if (useWebSearchNow) {
             const searchQuery = (smartPlan && smartPlan.searchQuery ? smartPlan.searchQuery : text);
             smartWebSearchQuery = String(searchQuery || "");
@@ -8444,7 +9093,8 @@ async function handleSendOnce() {
         const fallbackQuery = String((smartPlan && smartPlan.searchQuery) || text).trim().slice(0, 400);
         const normalizeSearchQuery = value => String(value || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
         const searchWasNotAlreadyTried = !smartWebSearchQuery || normalizeSearchQuery(fallbackQuery) !== normalizeSearchQuery(smartWebSearchQuery);
-        const needsFallbackWeb = (noUsefulEvidence || requestLooksLikeWebResearch(text)) &&
+        const needsFallbackWeb = !Boolean(resumeJob && String(resumeJob.webContextSnapshot || "").trim()) &&
+            (noUsefulEvidence || requestLooksLikeWebResearch(text)) &&
             !webContextHasResults && searchWasNotAlreadyTried && !driveData.fastReply && !routeIsPersonal;
         if (needsFallbackWeb) {
             updateRequestProgress(
@@ -8489,7 +9139,7 @@ async function handleSendOnce() {
             // One bounded evidence-gap review is available after retrieval. It
             // sends only a short public/non-personal source summary to Cloudflare;
             // personal memory and saved chat history are never included.
-            const allowEvidenceReview = Boolean(!fastMode && (smartMode || manualSearchRequested || explicitlyRequestedPublicSearch || requestLooksLikeWebResearch(text)) &&
+            const allowEvidenceReview = Boolean(!(resumeJob && String(resumeJob.webContextSnapshot || "").trim()) && !fastMode && (smartMode || manualSearchRequested || explicitlyRequestedPublicSearch || requestLooksLikeWebResearch(text)) &&
                 !driveRouteIsPersonal && processorPlan && processorPlan.smartSearch &&
                 processorPlan.smartSearch.allowFollowUpSearch && (smartWebContext || driveData.trainingContext || driveData.commonKnowledgeContext));
             if (allowEvidenceReview) {
@@ -8562,6 +9212,20 @@ async function handleSendOnce() {
             passiveWorkTaskId = await enqueuePassiveWorkTask(archiveTask);
         }
 
+        await persistActiveRequestCheckpoint({
+            stage: "evidence-ready",
+            webSearchQuery: String(smartWebSearchQuery || "").slice(0, 500),
+            searchSource: String(smartSearchSource || "").slice(0, 120),
+            webContextSnapshot: String(smartWebContext || "").slice(0, 12000),
+            smartSearchRoute: driveData && driveData.smartRoute ? driveData.smartRoute : null,
+            smartMemoryContextSnapshot: String(smartMemoryContext || "").slice(0, 9000),
+            localChatHistoryContextSnapshot: String(localChatHistoryContext || "").slice(0, 7000),
+            smartSearchPlan: smartPlan || null,
+            smartWebKnowledgeKey: smartWebKnowledgeKey,
+            specialistAssignments: currentRequestSpecialistAssignments,
+            completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "evidence-ready"]))
+        }, { immediate: true });
+
         const writingLabel = fastMode
             ? "⚡ Fast Reply: preparing a short answer..."
             : (getIsMainAIAutoMode()
@@ -8596,6 +9260,9 @@ async function handleSendOnce() {
             const processorPromptContext = buildProcessorPromptContext(processorPlan);
             if (processorPromptContext) promptMessages.splice(1, 0, { role: "system", content: processorPromptContext });
         }
+        if (resumeJob && resumeJob.partialOutput && !resumeJob.finalReply) {
+            promptMessages.splice(1, 0, { role: "system", content: "RECOVERY CHECKPOINT: A previous attempt generated this partial text before the tab or model worker stopped. Treat it as already-written work. Continue from its last point, avoid repeating it, and complete the original user request. Previously generated partial text:\n\n" + String(resumeJob.partialOutput).slice(-14000) });
+        }
         const specialistAssignmentsForGeneration = (!fastMode && getIsMainAIAutoMode())
             ? (currentRequestSpecialistAssignments.length ? currentRequestSpecialistAssignments.slice(0, 3) : inferClientTopicAssignments(text, 1))
             : [];
@@ -8618,7 +9285,47 @@ async function handleSendOnce() {
         }));
         let streamedReply = "";
         let data;
-        if (fastMode || isPersonalAI(selectedModel)) {
+        const recoveredFinalReply = resumeJob && String(resumeJob.finalReply || "").trim();
+        if (recoveredFinalReply) {
+            updateRequestProgress("Main AI: restoring completed answer checkpoint", "The final answer had already been generated and saved before the interruption. Restoring it without running the model again.");
+            data = {
+                ok: true,
+                choices: [{ message: { role: "assistant", content: recoveredFinalReply } }],
+                model: selectedModel,
+                activeModel: selectedModel,
+                memorySaved: false,
+                knowledgeSaved: false,
+                knowledgeKey: "",
+                memoryStore: "Knowledge Library",
+                memoryWarning: "",
+                loggingWarning: "",
+                logged: false,
+                savePending: true,
+                passiveLearningPending: true,
+                attachmentInfo: [],
+                failedAttempts: [],
+                skippedUnavailable: [],
+                usedFallback: false,
+                specialistResults: Array.isArray(resumeJob.specialistResults) ? resumeJob.specialistResults : [],
+                smartRoute: resumeJob.smartSearchRoute || null
+            };
+            passiveWorkTask = {
+                id: makePassiveWorkId(),
+                kind: "learn-turn",
+                topicAgentId: getRequestPrimaryTopicAgentId(),
+                topicAgentName: getRequestPrimaryTopicAgentName(),
+                model: selectedModel,
+                messages: [{ role: "user", content: text || "Please analyze the attached file(s)." }],
+                query: text || "Please analyze the attached file(s).",
+                reply: recoveredFinalReply,
+                route: resumeJob.smartSearchRoute && resumeJob.smartSearchRoute.route || "general-knowledge",
+                trainingMatches: [],
+                webQuery: resumeJob.webSearchQuery || text,
+                webContext: resumeJob.webContextSnapshot || "",
+                searchSource: resumeJob.searchSource || "Recovered request checkpoint",
+                classify: true
+            };
+        } else if (fastMode || isPersonalAI(selectedModel)) {
             const attachmentLooksLikeCode = attachmentsForProcessing.some(item => item.kind === "code" || /\.(html?|js|mjs|gs|css|py|ts|json)$/i.test(String(item.name || "")));
             const codingWorkload = isLikelyCodingRequest(text) || attachmentLooksLikeCode;
             const allocationTaskText = codingWorkload ? "Implement code change: " + text : text;
@@ -8653,6 +9360,7 @@ async function handleSendOnce() {
                     },
                     onBudgetExtension: info => updateRequestProgress("My AI reached its output allocation · negotiating more tokens", "Generated approximately " + Number(info.usedTokens || 0).toLocaleString() + " tokens. Requesting another block of " + Number(info.nextBlockTokens || 0).toLocaleString() + "; the total allowance expands as needed rather than stopping at a fixed answer-token ceiling.")
                 };
+                let lastRequestTokenCheckpointAt = 0;
                 const onFinalToken = piece => {
                     streamedReply += piece;
                     const now = Date.now();
@@ -8660,16 +9368,27 @@ async function handleSendOnce() {
                         window.__aiHubLastProgressPaint = now;
                         requestProgress.stream(streamedReply, streamedReply.length);
                     }
+                    if (now - lastRequestTokenCheckpointAt > 1800 || piece.includes("\n")) {
+                        lastRequestTokenCheckpointAt = now;
+                        persistActiveRequestCheckpoint({ stage: "generating-answer", partialOutput: streamedReply.slice(-24000), partialOutputCharacters: streamedReply.length, lastTokenAt: new Date().toISOString() });
+                    }
                 };
                 if (specialistPromptEntries.length > 1) {
                     // One local Qwen worker is intentionally used sequentially. Running
                     // multiple local sessions in parallel would multiply KV-cache and
                     // session memory and could reproduce std::bad_alloc.
-                    const specialistResults = [];
+                    const specialistResults = resumeJob && Array.isArray(resumeJob.specialistResults)
+                        ? resumeJob.specialistResults.filter(item => item && item.agentId && item.reply).slice(0, 3)
+                        : [];
+                    const completedSpecialistIds = new Set(specialistResults.map(item => String(item.agentId)));
                     const perAgentMax = Math.max(640, Math.min(1536, Math.floor(effectiveMaxOutputTokens / (specialistPromptEntries.length + 1))));
                     for (let i = 0; i < specialistPromptEntries.length; i++) {
                         throwIfActiveRequestStopped();
                         const entry = specialistPromptEntries[i];
+                        if (completedSpecialistIds.has(String(entry.assignment.agentId))) {
+                            updateRequestProgress("Main AI: reusing saved " + entry.assignment.agentName + " work", "This specialist already completed before the interruption. Its saved result is being reused instead of generating it again.");
+                            continue;
+                        }
                         updateRequestProgress("Main AI: " + entry.assignment.agentName + " specialist working", "Running specialist " + (i + 1) + " of " + specialistPromptEntries.length + " sequentially on the already-loaded Qwen model to protect device memory.");
                         const result = await runLocalModel(entry.messages, Object.assign({}, localCallbacks, {
                             taskText: entry.assignment.agentName + " specialist subtask: " + entry.assignment.subtask,
@@ -8689,6 +9408,12 @@ async function handleSendOnce() {
                             trainingMatches: Array.isArray(entry.driveData.trainingMatches) ? entry.driveData.trainingMatches.slice(0, 5) : []
                         });
                         currentRequestSpecialistResults = specialistResults.slice();
+                        await persistActiveRequestCheckpoint({
+                            stage: "specialist-completed",
+                            specialistResults: specialistResults,
+                            partialOutput: "",
+                            completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "specialist:" + String(entry.assignment.agentId)]))
+                        }, { immediate: true });
                     }
                     const synthesisMessages = buildMainAISynthesisMessages(promptMessages, specialistResults, text);
                     streamedReply = "";
@@ -8707,7 +9432,15 @@ async function handleSendOnce() {
                     const singleRunMessages = getIsMainAIAutoMode() && specialistPromptEntries.length === 1
                         ? specialistPromptEntries[0].messages
                         : promptMessages;
-                    localResult = await runLocalModel(singleRunMessages, Object.assign({}, localCallbacks, { onToken: onFinalToken }));
+                    const savedSingleSpecialist = resumeJob && specialistPromptEntries.length === 1 && Array.isArray(resumeJob.specialistResults)
+                        ? resumeJob.specialistResults.find(item => item && String(item.agentId) === String(specialistPromptEntries[0].assignment.agentId) && item.reply)
+                        : null;
+                    if (savedSingleSpecialist) {
+                        updateRequestProgress("Main AI: reusing saved specialist result", "The specialist completed before the interruption. Reusing its saved response instead of running the model again.");
+                        localResult = { reply: String(savedSingleSpecialist.reply), outputTokens: Number(savedSingleSpecialist.outputTokens || 0), device: "Saved specialist checkpoint", inputTokens: 0, contextShortened: false };
+                    } else {
+                        localResult = await runLocalModel(singleRunMessages, Object.assign({}, localCallbacks, { onToken: onFinalToken }));
+                    }
                     if (getIsMainAIAutoMode() && specialistPromptEntries.length === 1) {
                         currentRequestSpecialistResults = [{
                             agentId: specialistPromptEntries[0].assignment.agentId,
@@ -8717,11 +9450,15 @@ async function handleSendOnce() {
                             route: specialistPromptEntries[0].driveData.smartRoute && specialistPromptEntries[0].driveData.smartRoute.route || "general-knowledge",
                             trainingMatches: Array.isArray(specialistPromptEntries[0].driveData.trainingMatches) ? specialistPromptEntries[0].driveData.trainingMatches.slice(0, 5) : []
                         }];
+                        await persistActiveRequestCheckpoint({ stage: "specialist-completed", specialistResults: currentRequestSpecialistResults, completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "specialist:" + String(specialistPromptEntries[0].assignment.agentId)])) }, { immediate: true });
                     }
                 }
             }
             const replyText = String(localResult.reply || streamedReply || "").trim();
             if (!replyText) throw new Error("My AI returned an empty response.");
+            // The final reply and its background-save tasks are checkpointed together
+            // after the passive task records have been constructed below. Saving the
+            // reply alone here could make recovery skip the still-pending learning work.
             if (fastMode && /^FAST_REPLY_INSUFFICIENT:/i.test(replyText)) {
                 throw new Error("FAST_REPLY_INSUFFICIENT: " + replyText.replace(/^FAST_REPLY_INSUFFICIENT:\s*/i, "").trim());
             }
@@ -8783,7 +9520,11 @@ async function handleSendOnce() {
         } else {
             if (specialistPromptEntries.length > 1) {
                 updateRequestProgress("Main AI: running hosted specialists in parallel", "The Main AI delegated to " + specialistPromptEntries.map(entry => entry.assignment.agentName).join(" + ") + ". Separate hosted requests are being sent concurrently.");
-                const hostedSettled = await Promise.allSettled(specialistPromptEntries.map(async entry => {
+                const savedHostedResults = resumeJob && Array.isArray(resumeJob.specialistResults) ? resumeJob.specialistResults.filter(item => item && item.agentId && item.reply).slice(0, 3) : [];
+                const hostedResultsById = new Map(savedHostedResults.map(item => [String(item.agentId), item]));
+                const hostedPendingEntries = specialistPromptEntries.filter(entry => !hostedResultsById.has(String(entry.assignment.agentId)));
+                const hostedCheckpointLock = { chain: Promise.resolve() };
+                const hostedSettled = await Promise.allSettled(hostedPendingEntries.map(async entry => {
                     const result = await apiRequest({
                         action: "hostedChat",
                         model: selectedModel,
@@ -8794,7 +9535,7 @@ async function handleSendOnce() {
                         onRetry: info => updateRequestProgress(entry.assignment.agentName + " request failed temporarily · retrying", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
                     });
                     if (!result || result.ok !== true) throw new Error(result && result.error || entry.assignment.agentName + " did not return a response.");
-                    return {
+                    const specialistResult = {
                         agentId: entry.assignment.agentId,
                         agentName: entry.assignment.agentName,
                         subtask: entry.assignment.subtask,
@@ -8802,9 +9543,20 @@ async function handleSendOnce() {
                         route: entry.driveData.smartRoute && entry.driveData.smartRoute.route || "general-knowledge",
                         trainingMatches: Array.isArray(entry.driveData.trainingMatches) ? entry.driveData.trainingMatches.slice(0, 5) : []
                     };
+                    hostedResultsById.set(String(specialistResult.agentId), specialistResult);
+                    currentRequestSpecialistResults = Array.from(hostedResultsById.values()).slice(0, 3);
+                    hostedCheckpointLock.chain = hostedCheckpointLock.chain.then(() => persistActiveRequestCheckpoint({
+                        stage: "hosted-specialist-completed",
+                        specialistResults: currentRequestSpecialistResults,
+                        completedStages: Array.from(new Set([...(activeRequestJobRecord && activeRequestJobRecord.completedStages || []), "hosted-specialist:" + String(specialistResult.agentId)]))
+                    }, { immediate: true }));
+                    await hostedCheckpointLock.chain;
+                    return specialistResult;
                 }));
-                const specialistResults = hostedSettled.filter(item => item.status === "fulfilled").map(item => item.value);
+                const specialistResults = Array.from(hostedResultsById.values()).slice(0, 3);
                 const failedSpecialists = hostedSettled.filter(item => item.status === "rejected").map(item => String(item.reason && item.reason.message || item.reason));
+                currentRequestSpecialistResults = specialistResults;
+                await persistActiveRequestCheckpoint({ stage: "specialists-completed", specialistResults: specialistResults, completedStages: Array.from(new Set([...(activeRequestJobRecord.completedStages || []), "specialists-generated"])) }, { immediate: true });
                 if (!specialistResults.length) throw new Error("All delegated specialist requests failed: " + failedSpecialists.join(" | "));
                 currentRequestSpecialistResults = specialistResults;
                 const synthesisMessages = buildMainAISynthesisMessages(promptMessages, specialistResults, text);
@@ -8906,6 +9658,7 @@ async function handleSendOnce() {
             }
         }
 
+        const checkpointFinalReply = extractReply(data);
         if (getIsMainAIAutoMode() && currentRequestSpecialistResults.length > 1) {
             const finalAnswerForPrimary = extractReply(data);
             const byId = new Map(specialistPromptEntries.map(entry => [entry.assignment.agentId, entry]));
@@ -8935,6 +9688,19 @@ async function handleSendOnce() {
         } else {
             window.__aiHubAdditionalPassiveTasks = [];
         }
+        const pendingBackgroundTasks = [passiveWorkTask].concat(window.__aiHubAdditionalPassiveTasks || []).filter(Boolean);
+        if (passiveWorkTaskId) {
+            pendingBackgroundTasks.forEach(task => {
+                if (task && String(task.id || "") === String(passiveWorkTaskId)) task.upgradeExistingArchive = true;
+            });
+        }
+        await persistActiveRequestCheckpoint({
+            stage: "answer-ready",
+            finalReply: String(checkpointFinalReply || "").slice(0, 50000),
+            specialistResults: currentRequestSpecialistResults,
+            pendingPassiveWorkTasks: pendingBackgroundTasks,
+            completedStages: Array.from(new Set([...(activeRequestJobRecord && activeRequestJobRecord.completedStages || []), "answer-generated", "background-work-described"]))
+        }, { immediate: true });
         if (processorPlanWarning) smartSearchWarning = [smartSearchWarning, processorPlanWarning].filter(Boolean).join("\n");
         if (requestProgress) requestProgress.update("Preparing the answer for display", "The selected model returned a response. Drive/Sheets saving and knowledge organization are queued for passive background processing.");
         if (data.modelStates) applyModelStates(data.modelStates);
@@ -9035,24 +9801,46 @@ async function handleSendOnce() {
             metadata: assistantMessageRecord.metadata,
             generatedFiles: compactReply.generatedFiles
         });
-        if (passiveWorkTask || (window.__aiHubAdditionalPassiveTasks || []).length) {
+        let backgroundQueueError = "";
+        const backgroundTasksToQueue = [passiveWorkTask].concat(window.__aiHubAdditionalPassiveTasks || []).filter(Boolean);
+        const remainingBackgroundTasks = backgroundTasksToQueue.slice();
+        for (const backgroundTask of backgroundTasksToQueue) {
             try {
-                if (passiveWorkTask) {
-                    if (passiveWorkTaskId) await updatePassiveWorkTask(passiveWorkTask);
-                    else await enqueuePassiveWorkTask(passiveWorkTask);
+                if (passiveWorkTaskId && String(backgroundTask.id) === String(passiveWorkTaskId)) {
+                    await updatePassiveWorkTask(backgroundTask);
+                    const storedTask = await getPassiveTaskRecord(backgroundTask.id);
+                    if (!storedTask || storedTask.serverQueued !== true) throw new Error("Drive did not confirm the upgraded background task.");
+                } else {
+                    await enqueuePassiveWorkTaskAndConfirm(backgroundTask);
                 }
-                for (const extraTask of (window.__aiHubAdditionalPassiveTasks || [])) {
-                    await enqueuePassiveWorkTask(extraTask);
-                }
-                if (memoryStatus) {
-                    memoryStatus.innerText = "Background save queued · " + (1 + (window.__aiHubAdditionalPassiveTasks || []).length) + " specialist task(s)";
-                    memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
-                }
+                const index = remainingBackgroundTasks.findIndex(item => String(item && item.id) === String(backgroundTask && backgroundTask.id));
+                if (index >= 0) remainingBackgroundTasks.splice(index, 1);
+                await persistActiveRequestCheckpoint({ pendingPassiveWorkTasks: remainingBackgroundTasks, stage: remainingBackgroundTasks.length ? "background-tasks-queued" : "background-tasks-queued", completedStages: Array.from(new Set([...(activeRequestJobRecord && activeRequestJobRecord.completedStages || []), "background-task:" + String(backgroundTask.id || "queued")])) }, { immediate: true });
             } catch (queueError) {
-                console.warn("Could not persist passive specialist task; chat remains saved locally:", queueError);
-                if (memoryStatus) memoryStatus.innerText = "Local chat saved · background archive unavailable";
+                backgroundQueueError = String(queueError && queueError.message || queueError);
+                console.warn("Could not confirm Drive-backed background task; retaining request checkpoint:", queueError);
+                break;
             }
         }
+        if (backgroundQueueError) {
+            await finishActiveRequestJob("interrupted", {
+                stage: "background-save-pending",
+                progressTitle: "Answer displayed · background save pending",
+                progressDetail: "The answer is saved in this chat. Background learning remains in the local request checkpoint until Drive confirms it.",
+                lastError: backgroundQueueError,
+                finalReply: String(reply || "").slice(0, 50000),
+                pendingPassiveWorkTasks: remainingBackgroundTasks
+            });
+            if (memoryStatus) memoryStatus.innerText = "Answer saved · Drive background queue pending";
+            showFailoverNotification("Your answer is safe, but Drive did not confirm all background learning tasks. The pending work remains saved and can be resumed.", "warning");
+        } else {
+            await finishActiveRequestJob("completed", { finalReply: String(reply || "").slice(0, 50000), pendingPassiveWorkTasks: [], completedStages: Array.from(new Set([...(activeRequestJobRecord && activeRequestJobRecord.completedStages || []), "answer-displayed", "background-work-queued"])) });
+            if (memoryStatus && backgroundTasksToQueue.length) {
+                memoryStatus.innerText = "Background save queued · " + backgroundTasksToQueue.length + " specialist task(s)";
+                memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
+            }
+        }
+        await renderRecoverableRequestJobs();
         recordRuntimeEvent("message_completed", { model: selectedModel, responseCharacters: reply.length, memorySaved: data.memorySaved === true, spreadsheetLogged: data.logged === true, passiveSaveQueued: Boolean(passiveWorkTask), smartRoute: data.smartRoute && data.smartRoute.route || "unknown" }, true);
         requestLocalChatTitle(activeChatId, selectedModel);
         incrementUsage();
@@ -9138,12 +9926,20 @@ async function handleSendOnce() {
                 userInput.style.height = Math.min(userInput.scrollHeight, 180) + "px";
             }
             clearPendingRequestDraft();
-            appendMessage("assistant", "⏹ Request stopped. You can edit the restored prompt and send it again.");
+            if (activeRequestJobRecord) {
+                await finishActiveRequestJob("interrupted", { stage: "stopped", progressTitle: "Stopped by you", progressDetail: "Completed stages and partial generated text were saved. Resume is available below.", lastError: "Stopped by user", partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
+                await renderRecoverableRequestJobs();
+            }
+            appendMessage("assistant", "⏹ Request stopped. Its saved processing checkpoint can be resumed below.");
             setStatus("Request stopped", "text-yellow-300");
             recordRuntimeEvent("request_stopped_by_user", { model: selectedModel, requestCharacters: String(activeRequestOriginalText || text).length }, false);
             return;
         }
         const rootReason = String(error && error.message || error || "An unexpected error occurred.");
+        if (activeRequestJobRecord) {
+            await finishActiveRequestJob("interrupted", { stage: "interrupted", progressTitle: lastProgressStageTitle || "Processing interrupted", progressDetail: rootReason.slice(0, 900), lastError: rootReason.slice(0, 1500), partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
+            await renderRecoverableRequestJobs();
+        }
         const memoryAllocationFailure = /array buffer allocation failed|out of memory|oom|cannot allocate|memory access out of bounds|allocation failed/i.test(rootReason);
         const memoryGuidance = memoryAllocationFailure
             ? "\n\nMEMORY RECOVERY: The browser could not reserve a large contiguous memory buffer. This can happen when Qwen's prompt/KV cache, image pixel arrays, decoded audio, or another browser tab uses too much memory at the same time. AI Hub now reduces model context and retries image/audio processing at lower quality where it can do so safely. The original attached files remain stored locally. If the request still fails, choose a lower RAM mode, remove unnecessary attachments, or close other memory-heavy tabs."
@@ -9163,6 +9959,14 @@ async function handleSendOnce() {
         if (messages.length && messages[messages.length - 1].role === "user") messages.pop();
         console.error(error);
     } finally {
+        if (activeRequestJobRecord) {
+            try {
+                await persistActiveRequestCheckpoint({ status: "interrupted", stage: activeRequestJobRecord.stage || "interrupted" }, { immediate: true });
+            } catch (checkpointError) {
+                console.warn("Final request checkpoint could not be saved:", checkpointError);
+            }
+            activeRequestJobRecord = null;
+        }
         isSending = false;
         activeRequestAbortController = null;
         activeRequestAccepted = false;
@@ -9753,10 +10557,38 @@ stopTrainingBtn.addEventListener("click", stopTraining);
 // 17. REFRESH / RECOVERY
 // ====================================================
 
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && isSending && activeRequestJobRecord) {
+        persistActiveRequestCheckpoint({
+            status: "running",
+            lastHiddenAt: new Date().toISOString(),
+            partialOutput: String(activeRequestJobRecord.partialOutput || "").slice(-12000)
+        }, { immediate: true }).catch(error => console.warn("Could not save checkpoint when tab became hidden:", error));
+    }
+});
+
+window.addEventListener("pagehide", () => {
+    if (isSending && activeRequestJobRecord) {
+        try {
+            localStorage.setItem("ai_hub_last_interrupted_request_v1", JSON.stringify({ id: activeRequestJobRecord.id, updatedAt: new Date().toISOString() }));
+        } catch (_) {}
+        persistActiveRequestCheckpoint({ status: "interrupted", stage: activeRequestJobRecord.stage || "interrupted", progressTitle: activeRequestJobRecord.progressTitle || "Request interrupted by tab close" }, { immediate: true })
+            .catch(error => console.warn("Could not flush the checkpoint during pagehide:", error));
+    }
+});
+
 window.addEventListener("beforeunload", () => {
     if (isSending) {
-        // Persist this event locally; it will upload on the next page open.
-        recordRuntimeEvent("tab_closing_during_request", { model: modelSelect.value, note: "The local inference request may stop because the browser tab is closing." }, true);
+        // Stage and token checkpoints have already been written during the request.
+        // Keep a small synchronous backup marker as a final recovery hint; the
+        // full IndexedDB record is flushed continuously, not only at unload.
+        try {
+            if (activeRequestJobRecord) {
+                localStorage.setItem("ai_hub_last_interrupted_request_v1", JSON.stringify({ id: activeRequestJobRecord.id, updatedAt: new Date().toISOString() }));
+                persistActiveRequestCheckpoint({ status: "interrupted", stage: activeRequestJobRecord.stage || "interrupted", progressTitle: activeRequestJobRecord.progressTitle || "Request interrupted by tab close" }, { immediate: true });
+            }
+        } catch (_) {}
+        recordRuntimeEvent("tab_closing_during_request", { model: modelSelect.value, note: "The request checkpoint is saved locally; the live model session ends with the tab but cached weights remain on disk." }, true);
     }
 });
 
@@ -9827,7 +10659,7 @@ updateUsageDisplay();
 updateAlertButtons();
 updateSearchAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
-initializeTopicAgents().finally(() => initializeLocalChats()).then(() => { refreshTopicBackgroundStatus().catch(() => {}); schedulePassiveWorkDrain(9000); }).catch(error => console.warn("AI Hub startup was delayed:", error));
+initializeTopicAgents().finally(() => initializeLocalChats()).then(async () => { await renderRecoverableRequestJobs(); refreshTopicBackgroundStatus().catch(() => {}); schedulePassiveWorkDrain(9000); }).catch(error => console.warn("AI Hub startup was delayed:", error));
 restorePendingRequestDraft();
 refreshServerStatus().finally(scheduleStatusPolling);
 
