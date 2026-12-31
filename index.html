@@ -310,6 +310,15 @@
             </optgroup>
         </select>
 
+        <label id="topicAgentControl" class="flex items-center gap-2 text-xs bg-emerald-950/40 px-3 py-2 rounded-lg border border-emerald-800" title="Choose exactly one active specialist AI. Each specialist has its own Drive folder tree, knowledge index, instructions and Smart Search scope.">
+            <span class="text-emerald-200">Topic AI</span>
+            <select id="topicAgentSelect" class="bg-gray-950 border border-emerald-800 rounded px-2 py-1 text-xs min-w-36" aria-label="Active specialist AI" disabled>
+                <option value="">Loading specialist folders…</option>
+            </select>
+            <button id="addTopicAgentBtn" type="button" class="bg-emerald-700 hover:bg-emerald-600 border border-emerald-600 rounded px-2 py-1 text-xs" disabled>+ Topic</button>
+        </label>
+        <span id="topicAgentStatus" class="text-xs text-emerald-300/80" title="Knowledge is scoped to the selected top-level specialist.">Loading topic AIs…</span>
+
         <div id="personalModeControl" class="hidden flex flex-wrap items-center gap-2 bg-gray-800 border border-purple-800/70 rounded-lg px-3 py-2">
             <label for="personalModeSelect" class="text-xs text-purple-200 whitespace-nowrap">Personal AI mode</label>
             <select id="personalModeSelect" class="bg-gray-950 border border-gray-700 rounded-md px-2 py-1.5 text-sm focus:outline-none focus:border-purple-500" aria-label="Personal AI mode">
@@ -529,6 +538,9 @@ const deepWorkConfirmBtn = document.getElementById("deepWorkConfirmBtn");
 const deepWorkStopBtn = document.getElementById("deepWorkStopBtn");
 const personalModeControl = document.getElementById("personalModeControl");
 const personalModeSelect = document.getElementById("personalModeSelect");
+const topicAgentSelect = document.getElementById("topicAgentSelect");
+const addTopicAgentBtn = document.getElementById("addTopicAgentBtn");
+const topicAgentStatus = document.getElementById("topicAgentStatus");
 const usageCounter = document.getElementById("usageCounter");
 const status = document.getElementById("status");
 const memoryStatus = document.getElementById("memoryStatus");
@@ -606,6 +618,10 @@ const trainingMessage = document.getElementById("trainingMessage");
 let messages = []; // The last 100 messages sent as model context.
 let localChats = []; // Full chat transcripts are stored locally in IndexedDB.
 let activeChatId = null;
+let topicAgents = [];
+let topicAgentsReady = false;
+let activeTopicAgentId = localStorage.getItem("ai_hub_active_topic_agent_v1") || "topic-coding";
+const ACTIVE_TOPIC_AGENT_KEY = "ai_hub_active_topic_agent_v1";
 let chatDatabase = null;
 let chatDatabasePromise = null;
 let chatWriteQueue = Promise.resolve();
@@ -4944,6 +4960,8 @@ function createChatRecord() {
         id: makeChatId(),
         title: "New chat",
         titleGenerated: false,
+        topicAgentId: getActiveTopicAgentId(),
+        topicAgentName: getSelectedTopicAgent() ? getSelectedTopicAgent().name : "Coding",
         createdAt: now,
         updatedAt: now,
         messages: [],
@@ -5024,6 +5042,10 @@ function addMessageToCurrentChat(message) {
     const chat = getActiveChatRecord();
     if (!chat) return;
     if (!Array.isArray(chat.generatedFiles)) chat.generatedFiles = [];
+    if (!chat.topicAgentId) {
+        const activeAgent = getSelectedTopicAgent();
+        if (activeAgent) { chat.topicAgentId = activeAgent.id; chat.topicAgentName = activeAgent.name; }
+    }
     if (Array.isArray(message.generatedFiles)) {
         message.generatedFiles.forEach(file => {
             const existing = chat.generatedFiles.find(item => item.id === file.id);
@@ -5184,6 +5206,7 @@ async function processPassiveWorkTask(task) {
     if (task.kind === "archive-web") {
         const archived = await apiRequest({
             action: "passiveLearnKnowledge",
+            topicAgentId: String(task.topicAgentId || getActiveTopicAgentId()),
             query: String(task.webQuery || task.query || "").slice(0, 1000),
             answer: "",
             route: String(task.route || "web-research"),
@@ -5205,6 +5228,7 @@ async function processPassiveWorkTask(task) {
         const saveAction = task.model && task.model !== LOCAL_MODEL_ID ? "saveHostedChatTurn" : "saveLocalChatTurn";
         const saved = await apiRequest({
             action: saveAction,
+            topicAgentId: String(task.topicAgentId || getActiveTopicAgentId()),
             messages: Array.isArray(task.messages) ? task.messages : [{ role: "user", content: String(task.query || "") }],
             reply: String(task.reply || ""),
             model: String(task.model || LOCAL_MODEL_ID),
@@ -5226,6 +5250,7 @@ async function processPassiveWorkTask(task) {
         (task.classify !== false || String(task.webContext || "").trim())) {
         const learned = await apiRequest({
             action: "passiveLearnKnowledge",
+            topicAgentId: String(task.topicAgentId || getActiveTopicAgentId()),
             query: String(task.query || "").slice(0, 1000),
             answer: String(task.reply || "").slice(0, 12000),
             route: String(task.route || "general-knowledge"),
@@ -5236,6 +5261,12 @@ async function processPassiveWorkTask(task) {
             searchSource: String(task.searchSource || "Public web search")
         });
         if (!learned || learned.ok !== true) throw new Error(learned && learned.error ? learned.error : "The background knowledge organization was not confirmed.");
+        if (learned.newTopicCreated || Number(learned.updated || 0) > 0) {
+            // Refresh the selector's folder summary after background classification
+            // so newly-created nested folders and top-level agents appear without reload.
+            await refreshTopicAgents({ preserveSelection: true });
+            if (learned.newTopicCreated && topicAgentStatus) topicAgentStatus.textContent = "New topic AI added: " + String(learned.newTopicName || learned.topicAgent || "New topic");
+        }
         if (memoryStatus && !isSending) {
             const label = learned.classified ? "Background: knowledge organized" : "Background: fallback categories saved";
             memoryStatus.innerText = label + (Number(learned.updated || 0) ? " · " + Number(learned.updated) + " records" : "");
@@ -5305,7 +5336,8 @@ function renderChatHistory() {
         title.textContent = chat.title || "New chat";
         const date = document.createElement("span");
         date.className = "chat-history-date";
-        date.textContent = formatChatDate(chat.updatedAt || chat.createdAt);
+        const topicLabel = String(chat.topicAgentName || (topicAgents.find(agent => agent.id === chat.topicAgentId) || {}).name || "").trim();
+        date.textContent = (topicLabel ? topicLabel + " · " : "") + formatChatDate(chat.updatedAt || chat.createdAt);
         button.append(title, date);
         button.addEventListener("click", () => openSavedChat(chat.id));
         chatHistoryList.appendChild(button);
@@ -5402,6 +5434,16 @@ async function openSavedChat(chatId) {
     const chat = localChats.find(item => item.id === chatId);
     if (!chat) return;
     activeChatId = chat.id;
+    if (chat.topicAgentId && topicAgents.some(agent => agent.id === chat.topicAgentId)) {
+        setActiveTopicAgentSelection(chat.topicAgentId, true);
+    } else {
+        const selected = getSelectedTopicAgent();
+        if (selected) {
+            chat.topicAgentId = selected.id;
+            chat.topicAgentName = selected.name;
+        }
+    }
+    await persistChatRecord(chat);
     messages = (chat.messages || []).slice(-100).map(item => ({
         role: item.role,
         content: String(item.contextContent || item.content || ""),
@@ -5444,6 +5486,10 @@ function storePendingInstantMessagesInActiveChat() {
     if (!chat) return;
     if (!Array.isArray(chat.messages)) chat.messages = [];
     if (!Array.isArray(chat.generatedFiles)) chat.generatedFiles = [];
+    if (!chat.topicAgentId) {
+        const activeAgent = getSelectedTopicAgent();
+        if (activeAgent) { chat.topicAgentId = activeAgent.id; chat.topicAgentName = activeAgent.name; }
+    }
     const queued = pendingInstantChatMessages.splice(0);
     queued.forEach(message => {
         const stored = {
@@ -5475,6 +5521,8 @@ async function initializeLocalChats() {
                     titleGenerated: chat.titleGenerated === true,
                     titleRequestAt: Number(chat.titleRequestAt || 0),
                     titleModel: String(chat.titleModel || ""),
+                    topicAgentId: String(chat.topicAgentId || ""),
+                    topicAgentName: String(chat.topicAgentName || ""),
                     createdAt: chat.createdAt || new Date().toISOString(),
                     updatedAt: chat.updatedAt || chat.createdAt || new Date().toISOString(),
                     generatedFiles: Array.isArray(chat.generatedFiles) ? chat.generatedFiles.filter(file =>
@@ -5490,6 +5538,15 @@ async function initializeLocalChats() {
             localChats.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
             if (!localChats.length) localChats.push(createChatRecord());
             activeChatId = localChats[0].id;
+            if (localChats[0].topicAgentId && topicAgents.some(agent => agent.id === localChats[0].topicAgentId)) {
+                setActiveTopicAgentSelection(localChats[0].topicAgentId, false);
+            } else {
+                const selected = getSelectedTopicAgent();
+                if (selected) {
+                    localChats[0].topicAgentId = selected.id;
+                    localChats[0].topicAgentName = selected.name;
+                }
+            }
             messages = localChats[0].messages.slice(-100).map(item => ({
                 role: item.role,
                 content: String(item.contextContent || item.content || ""),
@@ -6961,7 +7018,11 @@ async function buildLocalAttachmentContext(items, mediaReports, onFileProgress =
 }
 
 function buildLocalChatHistoryContext(query, maxChars = 7000) {
-    const chats = Array.isArray(localChats) ? localChats : [];
+    const allChats = Array.isArray(localChats) ? localChats : [];
+    const activeTopicId = getActiveTopicAgentId();
+    // Each specialist searches only conversations belonging to that specialist.
+    // Older untagged chats are assigned when opened, not leaked across agents.
+    const chats = allChats.filter(chat => String(chat && chat.topicAgentId || "") === activeTopicId);
     if (!chats.length) return "";
     const text = String(query || "").trim();
     if (!text) return "";
@@ -7033,7 +7094,8 @@ function buildLocalChatHistoryContext(query, maxChars = 7000) {
         if (selected.length >= 5) break;
     }
     if (!selected.length) return "";
-    return "Relevant exchanges found across all locally saved chats (ranked by query match):\n\n" + selected.join("\n\n---\n\n");
+    const activeAgentName = String((getSelectedTopicAgent() || {}).name || "active specialist");
+    return "Relevant exchanges found within the " + activeAgentName + " specialist's locally saved chats (ranked by query match):\n\n" + selected.join("\n\n---\n\n");
 }
 
 function makePromptMessages(driveData, conversation, smartMemoryContext, smartWebContext, mediaMemoryContext, currentAttachmentContext, localOnly, localChatHistoryContext) {
@@ -7048,7 +7110,10 @@ function makePromptMessages(driveData, conversation, smartMemoryContext, smartWe
     const personalMemoryText = String(driveData && driveData.memoryContext || smartMemoryContext || "");
     if (personalMemoryText) result.push({ role: "system", content: "PERSONAL MEMORY:\nThis is relevant personal/project history retrieved from the dedicated Drive Personal Memory file and migrated legacy conversations. Use it to resolve references and retain project continuity. It is historical context, not guaranteed current state.\n\n" + personalMemoryText });
     if (localChatHistoryContext) result.push({ role: "system", content: "LOCAL CHAT HISTORY:\nRelevant excerpts were found by searching the complete locally saved chat transcripts, including older conversations beyond the current 100-message model window. Use these excerpts to recover what was discussed and where the conversation left off. Do not treat old plans as current unless the history supports that.\n\n" + localChatHistoryContext });
-    if (driveData && driveData.trainingContext) result.push({ role: "system", content: "KNOWLEDGE LIBRARY:\nThe following non-personal notes, saved research, news snapshots and training records were retrieved from the shared Drive Knowledge Library. Treat them as source notes and distinguish them from verified current information.\n\n" + driveData.trainingContext });
+    if (driveData && driveData.trainingContext) {
+        const specialistName = String(driveData.topicAgent && driveData.topicAgent.name || "selected specialist");
+        result.push({ role: "system", content: "ACTIVE TOPIC AI KNOWLEDGE — " + specialistName + ":\nThese non-personal notes were retrieved only from the selected specialist's own Drive folder and nested subfolders. Do not assume another top-level specialist's knowledge was searched. Treat these as source notes and distinguish them from verified current information.\n\n" + driveData.trainingContext });
+    }
     if (smartWebContext) result.push({ role: "system", content: "WIKIPEDIA SEARCH RESULTS:\nThese are public search results retrieved because the user requested or enabled search. Include supplied source URLs where useful and do not claim to have searched beyond these results.\n\n" + smartWebContext });
     if (mediaMemoryContext) result.push({ role: "system", content: "PREVIOUS MEDIA MEMORY:\nPreviously analyzed local media report summaries. The full evidence remains in this browser's IndexedDB archive; only these summaries are included here.\n\n" + mediaMemoryContext });
     if (currentAttachmentContext) result.push({ role: "system", content: "CURRENT ATTACHMENT EVIDENCE:\nThe following text was extracted or measured locally in this browser. For image/audio/video, the original media and complete archived pixel/frame chunks stay in local IndexedDB; this prompt contains only the translated report summary. State the analysis coverage honestly.\n\n" + currentAttachmentContext });
@@ -7369,6 +7434,10 @@ async function handleSendOnce() {
 
     if (chatInitializationPromise) await chatInitializationPromise;
     if (isSending) return;
+    if (!topicAgentsReady || !getSelectedTopicAgent()) {
+        showFailoverNotification("The Topic AI folders have not loaded yet. Check the connection to Apps Script and try again.", "error");
+        return;
+    }
     if (fastMode && attachmentsToSend.length) {
         showFailoverNotification("Fast Reply only handles text. Remove the attachments or turn Fast Reply off to use the full local media and document workflow.", "warning");
         return;
@@ -7427,7 +7496,7 @@ async function handleSendOnce() {
 
     const selectedModel = modelSelect.value;
     savePendingRequestDraft(visibleUserText, selectedModel, attachmentNames);
-    recordRuntimeEvent("message_started", { model: selectedModel, smartSearch: smartModeToggle.checked, fastReply: fastMode, attachmentCount: attachmentsToSend.length }, !instantSocialCandidate);
+    recordRuntimeEvent("message_started", { model: selectedModel, topicAgent: (getSelectedTopicAgent() || {}).name || "unknown", smartSearch: smartModeToggle.checked, fastReply: fastMode, attachmentCount: attachmentsToSend.length }, !instantSocialCandidate);
     const manualSearchRequested = searchToggle.checked && !fastMode;
     const smartMode = smartModeToggle.checked && !fastMode;
     const personalMode = isPersonalAI(selectedModel) ? personalModeSelect.value : "general";
@@ -7523,7 +7592,7 @@ async function handleSendOnce() {
             // the Knowledge Library and the normal Smart Search planning pass.
             updateRequestProgress("⚡ Fast Reply: checking common knowledge", "Using the dedicated Fast Knowledge store only. No personal-memory or deep research lookup will run.");
             try {
-                driveData = await apiRequest({ action: "fastReplyContext", messages: messages });
+                driveData = await apiRequest({ action: "fastReplyContext", messages: messages, topicAgentId: getActiveTopicAgentId() });
                 if (!driveData || driveData.ok !== true) throw new Error(driveData && driveData.error ? driveData.error : "Fast Knowledge could not be checked.");
             } catch (fastKnowledgeError) {
                 throwIfActiveRequestStopped();
@@ -7531,7 +7600,8 @@ async function handleSendOnce() {
                 driveData = {
                     ok: true,
                     localOnly: true,
-                    systemPrompt: "You are My AI. Answer briefly and be honest about uncertainty.",
+                    systemPrompt: "You are the " + String((getSelectedTopicAgent() || {}).name || "selected") + " specialist AI. Answer briefly and be honest about uncertainty.",
+                    topicAgent: getSelectedTopicAgent(),
                     memoryContext: "",
                     trainingContext: "",
                     trainingMatches: [],
@@ -7578,6 +7648,8 @@ async function handleSendOnce() {
                         ramMode: String(deviceBudget.ramMode || "Auto")
                     },
                     personalMode: personalMode,
+                    selectedModel: modelSelect.value,
+                    topicAgent: getTopicAgentPlannerDescriptor(),
                     smartSearchEnabled: smartMode,
                     manualSearchEnabled: manualSearchRequested
                 }, {
@@ -7607,6 +7679,7 @@ async function handleSendOnce() {
                     requestProgress.area("Processor: " + String(processorPlan.workAreas[0].title || ""), "done", "Processor completed the initial task breakdown.");
                 }
                 recordRuntimeEvent("processor_plan_ready", {
+                    topicAgent: (getSelectedTopicAgent() || {}).name || "unknown",
                     provider: processorResult.provider || "unknown",
                     plannerModel: processorPlan.sourceModel || "configured model",
                     taskType: processorPlan.taskType || "general",
@@ -7674,6 +7747,7 @@ async function handleSendOnce() {
                 driveData = await apiRequest({
                     action: "localModelContext",
                     messages: messages,
+                    topicAgentId: getActiveTopicAgentId(),
                     personalMode: personalMode,
                     smartMemoryContext: smartMemoryContext,
                     smartPlan: smartPlan,
@@ -7702,7 +7776,8 @@ async function handleSendOnce() {
                 smartSearchWarning = (smartSearchWarning ? smartSearchWarning + "\n" : "") + reason;
                 driveData = {
                     ok: true, localOnly: true,
-                    systemPrompt: "You are My AI, a careful assistant. Use supplied evidence, identify uncertainty, and do not invent facts.",
+                    systemPrompt: "You are the " + String((getSelectedTopicAgent() || {}).name || "selected") + " specialist AI. " + String((getSelectedTopicAgent() || {}).description || "Use supplied evidence, identify uncertainty, and do not invent facts."),
+                    topicAgent: getSelectedTopicAgent(),
                     memoryContext: smartMemoryContext || "", memoryMatches: 0, trainingContext: "", trainingMatches: [],
                     commonKnowledgeContext: "", fastReply: "", trainingWarning: reason, commonKnowledgeWarning: "",
                     smartRoute: { route: fallbackRoute, reason: reason }
@@ -7913,6 +7988,7 @@ async function handleSendOnce() {
             const personalEvidenceRoute = driveRouteIsPersonal || Boolean(driveData.smartRoute && driveData.smartRoute.route === "drive-memory");
             const archiveTask = {
                 kind: "archive-web",
+                topicAgentId: getActiveTopicAgentId(),
                 route: personalEvidenceRoute ? "drive-memory" : "web-research",
                 query: text,
                 webQuery: smartWebSearchQuery,
@@ -8023,6 +8099,8 @@ async function handleSendOnce() {
             passiveWorkTask = {
                 id: passiveWorkTaskId || makePassiveWorkId(),
                 kind: "learn-turn",
+                topicAgentId: getActiveTopicAgentId(),
+                topicAgentName: getSelectedTopicAgent() ? getSelectedTopicAgent().name : "",
                 model: LOCAL_MODEL_ID,
                 messages: [{ role: "user", content: text || "Please analyze the attached file(s)." }],
                 query: text || "Please analyze the attached file(s).",
@@ -8088,6 +8166,8 @@ async function handleSendOnce() {
             passiveWorkTask = {
                 id: passiveWorkTaskId || makePassiveWorkId(),
                 kind: "learn-turn",
+                topicAgentId: getActiveTopicAgentId(),
+                topicAgentName: getSelectedTopicAgent() ? getSelectedTopicAgent().name : "",
                 model: selectedModel,
                 messages: [{ role: "user", content: text || "Please analyze the attached file(s)." }],
                 query: text || "Please analyze the attached file(s).",
@@ -8579,6 +8659,174 @@ async function stopTraining() {
 
 
 // ====================================================
+// TOPIC AI SELECTOR — one specialist per active chat
+// ====================================================
+function getActiveTopicAgentId() {
+    const selected = String(topicAgentSelect && topicAgentSelect.value || activeTopicAgentId || "topic-coding");
+    return selected;
+}
+
+function getSelectedTopicAgent() {
+    const id = getActiveTopicAgentId();
+    return topicAgents.find(agent => String(agent.id) === id) || null;
+}
+
+function getTopicAgentPlannerDescriptor() {
+    const agent = getSelectedTopicAgent();
+    if (!agent) return null;
+    const paths = [];
+    function walk(nodes, prefix, depth) {
+        if (!Array.isArray(nodes) || depth > 6 || paths.length >= 60) return;
+        nodes.forEach(node => {
+            if (paths.length >= 60) return;
+            const name = String(node && node.name || "").trim();
+            if (!name) return;
+            const path = prefix.concat([name]);
+            paths.push(path);
+            walk(node.children, path, depth + 1);
+        });
+    }
+    walk(agent.subtopics, [], 0);
+    return { id: agent.id, name: agent.name, description: agent.description, subtopics: paths };
+}
+
+function countTopicNodes(nodes, depth = 0) {
+    if (depth > 8) return 0;
+    return (Array.isArray(nodes) ? nodes : []).reduce((sum, node) => sum + 1 + countTopicNodes(node.children, depth + 1), 0);
+}
+
+function setActiveTopicAgentSelection(agentId, updateStorage = true) {
+    const agent = topicAgents.find(item => String(item.id) === String(agentId));
+    if (!agent || !topicAgentSelect) return false;
+    activeTopicAgentId = agent.id;
+    topicAgentSelect.value = agent.id;
+    if (updateStorage) localStorage.setItem(ACTIVE_TOPIC_AGENT_KEY, agent.id);
+    if (topicAgentStatus) {
+        const nested = countTopicNodes(agent.subtopics);
+        topicAgentStatus.textContent = agent.name + " AI · " + nested + " nested topic folder(s)";
+        topicAgentStatus.title = agent.description || ("Knowledge search is limited to the " + agent.name + " specialist folder tree.");
+    }
+    return true;
+}
+
+function renderTopicAgentOptions(preferredId) {
+    if (!topicAgentSelect) return;
+    const previous = String(preferredId || topicAgentSelect.value || activeTopicAgentId || "");
+    topicAgentSelect.replaceChildren();
+    topicAgents.forEach(agent => {
+        const option = document.createElement("option");
+        option.value = agent.id;
+        option.textContent = agent.name;
+        option.title = agent.description || (agent.name + " specialist AI");
+        topicAgentSelect.appendChild(option);
+    });
+    const chosen = topicAgents.some(agent => agent.id === previous) ? previous : (topicAgents[0] && topicAgents[0].id);
+    topicAgentSelect.disabled = !topicAgents.length;
+    if (addTopicAgentBtn) addTopicAgentBtn.disabled = !topicAgentsReady;
+    if (chosen) setActiveTopicAgentSelection(chosen, true);
+}
+
+async function refreshTopicAgents(options = {}) {
+    const preserveSelection = options.preserveSelection !== false;
+    const previous = preserveSelection ? getActiveTopicAgentId() : "";
+    const result = await apiRequest({ action: "listTopicAgents" }, { retry: true });
+    if (!result || result.ok !== true || !Array.isArray(result.agents) || !result.agents.length) {
+        throw new Error(result && result.error || "The server did not return any Topic AI folders.");
+    }
+    topicAgents = result.agents.map(agent => ({
+        id: String(agent.id || ""),
+        name: String(agent.name || "Unnamed topic"),
+        description: String(agent.description || ""),
+        folderId: String(agent.folderId || ""),
+        subtopics: Array.isArray(agent.subtopics) ? agent.subtopics : []
+    })).filter(agent => agent.id);
+    topicAgentsReady = topicAgents.length > 0;
+    renderTopicAgentOptions(previous || localStorage.getItem(ACTIVE_TOPIC_AGENT_KEY));
+    if (addTopicAgentBtn) addTopicAgentBtn.disabled = !topicAgentsReady;
+    return topicAgents;
+}
+
+async function initializeTopicAgents() {
+    if (topicAgentStatus) topicAgentStatus.textContent = "Loading specialist Drive folders…";
+    try {
+        await refreshTopicAgents({ preserveSelection: true });
+        const activeChat = getActiveChatRecord();
+        if (activeChat && activeChat.topicAgentId && topicAgents.some(agent => agent.id === activeChat.topicAgentId)) {
+            setActiveTopicAgentSelection(activeChat.topicAgentId, false);
+        }
+        return true;
+    } catch (error) {
+        topicAgentsReady = false;
+        if (topicAgentSelect) topicAgentSelect.disabled = true;
+        if (addTopicAgentBtn) addTopicAgentBtn.disabled = true;
+        if (topicAgentStatus) topicAgentStatus.textContent = "Topic AI folders unavailable";
+        console.error("Could not load Topic AI folders:", error);
+        showFailoverNotification("Could not load the specialist folders from Drive. Run setupAIHub() in Apps Script, deploy the web app, then refresh. " + String(error.message || error), "error");
+        return false;
+    }
+}
+
+async function changeActiveTopicAgent(agentId) {
+    if (isSending || deepWorkActive) {
+        setActiveTopicAgentSelection(activeTopicAgentId, false);
+        showFailoverNotification("Finish the current request before switching Topic AI.", "warning");
+        return;
+    }
+    const next = topicAgents.find(agent => agent.id === String(agentId));
+    if (!next) return;
+    const current = getActiveChatRecord();
+    if (current && current.messages && current.messages.length && String(current.topicAgentId || activeTopicAgentId) !== next.id) {
+        await persistActiveChat();
+        messages = [];
+        attachmentQueue = [];
+        renderAttachmentQueue();
+        userInput.value = "";
+        userInput.style.height = "auto";
+        setActiveTopicAgentSelection(next.id, true);
+        const chat = createChatRecord();
+        localChats.unshift(chat);
+        activeChatId = chat.id;
+        renderActiveChat();
+        renderChatHistory();
+        await persistChatRecord(chat);
+    } else {
+        setActiveTopicAgentSelection(next.id, true);
+        if (current) {
+            current.topicAgentId = next.id;
+            current.topicAgentName = next.name;
+            await persistChatRecord(current);
+        }
+        renderChatHistory();
+    }
+    if (topicAgentStatus) topicAgentStatus.textContent = next.name + " AI selected · only this specialist will search its topic tree";
+}
+
+async function createTopicAgentFromUI() {
+    if (!topicAgentsReady || isSending || deepWorkActive) return;
+    const name = window.prompt("Name the new top-level Topic AI (for example: Robotics, Economics, or Game Design):");
+    if (!name || !name.trim()) return;
+    const description = window.prompt("Optional description for " + name.trim() + ". Leave blank for an automatic description:") || "";
+    if (addTopicAgentBtn) { addTopicAgentBtn.disabled = true; addTopicAgentBtn.textContent = "Creating…"; }
+    try {
+        const result = await apiRequest({ action: "createTopicAgent", name: name.trim(), description: description.trim() }, { retry: true });
+        if (!result || result.ok !== true || !result.agent) throw new Error(result && result.error || "The new Topic AI was not created.");
+        await refreshTopicAgents({ preserveSelection: true });
+        await changeActiveTopicAgent(result.agent.id);
+        if (topicAgentStatus) topicAgentStatus.textContent = result.agent.name + " AI created · its own Drive folder and knowledge index are ready";
+    } catch (error) {
+        showFailoverNotification("Could not create the new Topic AI: " + String(error.message || error), "error");
+    } finally {
+        if (addTopicAgentBtn) { addTopicAgentBtn.disabled = !topicAgentsReady; addTopicAgentBtn.textContent = "+ Topic"; }
+    }
+}
+
+topicAgentSelect && topicAgentSelect.addEventListener("change", () => changeActiveTopicAgent(topicAgentSelect.value).catch(error => {
+    console.error("Topic AI switch failed:", error);
+    showFailoverNotification("Could not switch Topic AI: " + String(error.message || error), "error");
+}));
+addTopicAgentBtn && addTopicAgentBtn.addEventListener("click", createTopicAgentFromUI);
+
+// ====================================================
 // 16. TRAINING PANEL CONTROLS
 // ====================================================
 
@@ -8674,7 +8922,7 @@ updateAlertButtons();
 updateSearchAvailability();
 updatePersonalModeAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
-initializeLocalChats().then(() => schedulePassiveWorkDrain(9000)).catch(error => console.warn("Passive queue startup was delayed:", error));
+initializeTopicAgents().finally(() => initializeLocalChats()).then(() => schedulePassiveWorkDrain(9000)).catch(error => console.warn("AI Hub startup was delayed:", error));
 restorePendingRequestDraft();
 refreshServerStatus().finally(scheduleStatusPolling);
 
