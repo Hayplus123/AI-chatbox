@@ -6968,12 +6968,16 @@ async function refreshServerStatus() {
 // are downloaded (first run); prompts and generated replies are not sent to
 // the model host. Drive calls below are storage/search operations only.
 
-const LOCAL_MODEL_WORKER_SOURCE = String.raw`import * as Transformers from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
-const pipeline = Transformers.pipeline;
-const TextStreamer = Transformers.TextStreamer;
-const env = Transformers.env;
-const ModelRegistry = Transformers.ModelRegistry || null;
-const InterruptableStoppingCriteria = Transformers.InterruptableStoppingCriteria || null;
+const LOCAL_MODEL_WORKER_SOURCE = String.raw`// Load Transformers.js dynamically so CDN/module failures can be reported to the page
+// instead of terminating the module worker before it can send a useful error.
+let Transformers = null;
+let pipeline = null;
+let TextStreamer = null;
+let env = null;
+let ModelRegistry = null;
+let InterruptableStoppingCriteria = null;
+let transformersRuntimePromise = null;
+let lastWorkerCommandId = 0;
 
 let generator = null;
 // Module workers run in strict mode: this promise must be declared. It prevents
@@ -6988,8 +6992,46 @@ let INPUT_TOKEN_BUDGET = 2048;
 let OUTPUT_TOKEN_BUDGET = 2048;
 
 function send(id, type, extra) {
-  self.postMessage(Object.assign({ id: id, type: type }, extra || {}));
+  try { self.postMessage(Object.assign({ id: id, type: type }, extra || {})); }
+  catch (postError) {
+    // Avoid throwing from a progress callback if a payload cannot be cloned.
+    try { self.postMessage({ id: id, type: "workerDiagnostic", message: "Worker could not post a progress message: " + String(postError && postError.message || postError) }); } catch (_) {}
+  }
 }
+
+async function ensureTransformersRuntime(id) {
+  if (pipeline && env) return;
+  if (transformersRuntimePromise) return transformersRuntimePromise;
+  transformersRuntimePromise = (async function() {
+    try {
+      send(id, "progress", { message: "Starting the local inference runtime…" });
+      Transformers = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2");
+      pipeline = Transformers.pipeline;
+      TextStreamer = Transformers.TextStreamer;
+      env = Transformers.env;
+      ModelRegistry = Transformers.ModelRegistry || null;
+      InterruptableStoppingCriteria = Transformers.InterruptableStoppingCriteria || null;
+      if (typeof pipeline !== "function" || !env) {
+        throw new Error("The downloaded Transformers.js package did not expose its pipeline/runtime interface.");
+      }
+      send(id, "runtimeReady", { version: "4.3.2" });
+    } catch (error) {
+      const detail = String(error && (error.stack || error.message) || error);
+      throw new Error("Transformers.js could not initialize inside the model worker. This is a runtime/CDN/module-loading failure, not a Qwen generation failure. Check the connection, browser extensions and console. Details: " + detail);
+    }
+  })();
+  try {
+    await transformersRuntimePromise;
+  } catch (error) {
+    transformersRuntimePromise = null;
+    throw error;
+  }
+}
+
+self.addEventListener("unhandledrejection", function(event) {
+  const reason = event && event.reason;
+  send(lastWorkerCommandId, "fatal", { message: "Unhandled promise rejection inside the local model worker: " + String(reason && (reason.stack || reason.message) || reason || "unknown rejection") });
+});
 
 // Small local models can occasionally enter a degenerate token loop. Detect
 // obvious repeated strings/word sequences early so we do not display thousands
@@ -7070,6 +7112,7 @@ async function isQwenPipelineCached(preferredDtype = "") {
 }
 
 async function checkModelCache(id) {
+  await ensureTransformersRuntime(id);
   const cacheInfo = await isQwenPipelineCached();
   send(id, "cacheStatus", { cached: cacheInfo.cached, cachedDtypes: cacheInfo.dtypes, model: MODEL_ID, cacheKey: env.cacheKey });
 }
@@ -7086,6 +7129,7 @@ function explainQwenAllocationFailure(error, attempts) {
 }
 
 async function loadModel(id, options = {}) {
+  await ensureTransformersRuntime(id);
   if (generator) {
     send(id, "ready", { device: actualDevice, dtype: actualDtype, activeDtype: actualDtype, model: MODEL_ID, cached: true });
     return;
@@ -7214,7 +7258,6 @@ async function loadModel(id, options = {}) {
     }
     throw new Error("Qwen could not initialize on WebGPU or CPU/WASM. AI Hub preserved the browser cache and did not delete the saved model. Attempts: " + attempts.join(" | "));
   }
-}
   })();
   try {
     await modelLoadPromise;
@@ -7277,6 +7320,7 @@ function trimMessages(messages, requestedLimit) {
 self.onmessage = async function(event) {
   const data = event.data || {};
   const id = data.id;
+  lastWorkerCommandId = Number(id || 0);
   try {
     if (data.type === "cancel") {
       const targetId = String(data.targetId || "");
@@ -7303,6 +7347,7 @@ self.onmessage = async function(event) {
       return;
     }
     if (data.type === "generate") {
+      await ensureTransformersRuntime(id);
       if (!generator) await loadModel(id, { forceWasm: data.forceWasm === true });
       const modelConfig = generator && generator.model && generator.model.config ? generator.model.config : {};
       const modelContextLimit = Number(modelConfig.max_position_embeddings || modelConfig.n_positions || modelConfig.max_sequence_length || 32768);
@@ -7523,6 +7568,18 @@ function getLocalModelWorker() {
         const data = event.data || {};
         const pending = localModelRequests.get(data.id);
         if (!pending) return;
+        if (data.type === "workerDiagnostic") {
+            console.warn("AI Hub local worker diagnostic:", data.message || "unknown diagnostic");
+            return;
+        }
+        if (data.type === "runtimeReady") {
+            if (pending.touch) pending.touch();
+            return;
+        }
+        if (data.type === "fatal") {
+            pending.reject(new Error(String(data.message || "The local model worker reported an internal error.")));
+            return;
+        }
         if (data.type === "progress") {
             if (pending.touch) pending.touch();
             const p = data.progress || {};
@@ -7596,16 +7653,38 @@ function getLocalModelWorker() {
         }
     });
     localModelWorker.addEventListener("error", event => {
-        const message = "The local model worker stopped unexpectedly" + (event.message ? ": " + event.message : ".");
-        localModelRequests.forEach(pending => pending.reject(new Error(message)));
+        const details = [];
+        if (event && event.message) details.push(String(event.message));
+        if (event && event.filename) details.push("file=" + String(event.filename));
+        if (event && event.lineno) details.push("line=" + String(event.lineno) + (event.colno ? ", column=" + String(event.colno) : ""));
+        if (event && event.error) {
+            const stack = String(event.error.stack || event.error.message || "");
+            if (stack) details.push(stack.slice(0, 1800));
+        }
+        const message = "The local model worker stopped unexpectedly. " + (details.length ? "Worker details: " + details.join(" | ") : "The browser did not expose a JavaScript error. Possible causes include memory pressure, an ONNX/WASM runtime crash, a GPU device reset, or a blocked module download. Check Chrome's console and available memory.");
+        const error = new Error(message);
+        error.name = "LocalModelWorkerCrash";
+        localModelRequests.forEach(pending => pending.reject(error));
         localModelRequests.clear();
         localModelWorker = null;
         localModelIsReady = false;
+        localModelDevice = "";
         localModelLoadPromise = null;
         if (localModelWorkerUrl) {
             try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {}
             localModelWorkerUrl = "";
         }
+    });
+    localModelWorker.addEventListener("messageerror", event => {
+        const error = new Error("The local model worker sent a message that the page could not deserialize. This usually indicates an invalid or oversized worker message. " + String(event && event.message || ""));
+        localModelRequests.forEach(pending => pending.reject(error));
+        localModelRequests.clear();
+        localModelIsReady = false;
+        localModelDevice = "";
+        try { localModelWorker.terminate(); } catch (_) {}
+        localModelWorker = null;
+        localModelLoadPromise = null;
+        if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
     });
     return localModelWorker;
 }
@@ -7891,8 +7970,8 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
             }, loadCallbacks);
         } catch (firstError) {
             const message = String(firstError && firstError.message || firstError || "");
-            const retryableLoadError = /failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|timed out|worker stopped unexpectedly|stopped reporting progress or generating text|worker was restarted after another request timed out/i.test(message);
-            if (options.forceWasm === true || activeRequestStopRequested || !retryableLoadError) throw firstError;
+            const retryableLoadError = /failed to fetch|networkerror|network request failed|connection reset|load failed|temporarily unavailable|timed out|local model worker stopped unexpectedly|worker stopped unexpectedly|message that the page could not deserialize|stopped reporting progress or generating text|worker was restarted after another request timed out/i.test(message);
+            if (options.forceWasm === true || activeRequestStopRequested || !retryableLoadError || /Transformers\.js could not initialize inside the model worker/i.test(message)) throw firstError;
             const retryNote = "Qwen loading encountered a temporary error. Retrying once with CPU/WASM without deleting cached files. " + message;
             if (isSending && !activeRequestStopRequested) playRetrySound();
             if (onProgress) onProgress(retryNote);
@@ -8012,7 +8091,8 @@ async function restoreCachedLocalModelOnStartup() {
         activeModelLabel.textContent = "Automatic Qwen restore failed · will retry when online";
         loadLocalModelBtn.textContent = "Retry My AI Restore";
         setStatus("My AI restore failed", "text-red-400");
-        showFailoverNotification("AI Hub could not finish loading My AI. The cache and saved-model marker were preserved; it will retry when the browser reconnects or when My AI is selected again. Details: " + String(error && error.message || error), "error");
+        const loadFailureDetail = String(error && error.message || error);
+        showFailoverNotification("AI Hub could not finish loading My AI. The cache and saved-model marker were preserved. " + (/worker stopped unexpectedly|workercrash|WASM|ONNX|Transformers\.js/i.test(loadFailureDetail) ? "The runtime failure has been identified as a worker/runtime initialization problem; AI Hub will use the CPU/WASM recovery path on the next explicit retry. " : "AI Hub will retry after the browser reconnects or when My AI is selected again. ") + "Details: " + loadFailureDetail, "error");
     } finally {
         loadLocalModelBtn.disabled = false;
     }
@@ -8086,7 +8166,7 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                 retryAttempt++;
                 const reason = String(error && error.message || error);
                 if (isSending && !activeRequestStopRequested) playRetrySound();
-                const requiresWasmFallback = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost/i.test(reason);
+                const requiresWasmFallback = /webgpu.*(?:lost|device|failed)|device lost|gpu device.*lost|local model worker stopped unexpectedly|localmodelworkercrash|worker.*terminated unexpectedly/i.test(reason);
                 const workerStillExists = Boolean(localModelWorker);
                 const retryInfo = {
                     attempt: retryAttempt,
@@ -8098,7 +8178,7 @@ async function runLocalModel(promptMessages, callbacks = {}) {
                     detail: workerStillExists && localModelIsReady
                         ? "A temporary request failure occurred. Retrying with the already-loaded Qwen model; no reload or weight download is needed."
                         : (requiresWasmFallback
-                            ? "The WebGPU execution device failed. The worker will recover using CPU/WASM; this rebuild is only for the failed execution backend."
+                            ? "The worker or WebGPU execution context failed. AI Hub is rebuilding the worker with the lower-memory CPU/WASM backend and cached Qwen weights. This is only done because the previous worker no longer exists; it is not a routine retry."
                             : "The worker itself stopped responding and had to be recreated. AI Hub will restore the model from its browser cache; it will not intentionally download the weights again if they are cached.")
                 };
                 if (callbacks.onRetry) callbacks.onRetry(retryInfo);
