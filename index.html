@@ -226,7 +226,7 @@
         <div class="flex flex-wrap items-center gap-3">
             <h1 class="text-xl font-bold">🤖 AI Hub & Dataset Collector</h1>
             <span id="status" class="text-xs bg-gray-800 text-green-400 px-3 py-2 rounded-full">● Browser-local AI</span>
-            <button id="loadLocalModelBtn" type="button" title="Load My AI, cache its model files in this browser, and request persistent storage so the browser is less likely to evict them." class="text-xs bg-blue-700 hover:bg-blue-600 border border-blue-500 px-3 py-2 rounded-lg">Load / Save My AI</button>
+            <button id="loadLocalModelBtn" type="button" class="hidden" aria-hidden="true" tabindex="-1">Automatic model loader</button>
         </div>
         <div class="flex flex-wrap items-center gap-2">
             <button id="openTrainingBtn" type="button" class="bg-purple-700 hover:bg-purple-600 px-3 py-2 rounded-lg text-xs font-medium">🧠 Training</button>
@@ -318,20 +318,11 @@
             <button id="addTopicAgentBtn" type="button" class="bg-emerald-700 hover:bg-emerald-600 border border-emerald-600 rounded px-2 py-1 text-xs" disabled>+ Topic</button>
         </label>
         <span id="topicAgentStatus" class="text-xs text-emerald-300/80" title="Knowledge is scoped to the selected top-level specialist.">Loading topic AIs…</span>
+        <span id="topicBackgroundStatus" class="text-xs text-sky-300/80" title="Cloudflare-only background organization can continue after this tab closes.">Background organizer: connecting…</span>
 
-        <div id="personalModeControl" class="hidden flex flex-wrap items-center gap-2 bg-gray-800 border border-purple-800/70 rounded-lg px-3 py-2">
-            <label for="personalModeSelect" class="text-xs text-purple-200 whitespace-nowrap">Personal AI mode</label>
-            <select id="personalModeSelect" class="bg-gray-950 border border-gray-700 rounded-md px-2 py-1.5 text-sm focus:outline-none focus:border-purple-500" aria-label="Personal AI mode">
-                <option value="general">General</option>
-                <option value="coding">Coding</option>
-                <option value="research">Research</option>
-                <option value="creative">Creative</option>
-                <option value="math">Math &amp; Logic</option>
-            </select>
-        </div>
     </div>
 <div class="mt-2 text-xs text-blue-300">
-Selected model: <span id="activeModelLabel">My AI not loaded yet · Qwen 2.5 0.5B Q4</span> · <span id="localModelStorageLabel" title="Shows whether the local model files were found in this browser's persistent cache">Model save: not checked</span>
+Selected model: <span id="activeModelLabel">My AI will load automatically · Qwen 2.5 0.5B Q4</span> · <span id="localModelStorageLabel" title="Shows whether the local model files were found in this browser's persistent cache">Model save: not checked</span>
     </div>
 </header>
 
@@ -536,11 +527,10 @@ const deepWorkConfirmModal = document.getElementById("deepWorkConfirmModal");
 const deepWorkConfirmCountdown = document.getElementById("deepWorkConfirmCountdown");
 const deepWorkConfirmBtn = document.getElementById("deepWorkConfirmBtn");
 const deepWorkStopBtn = document.getElementById("deepWorkStopBtn");
-const personalModeControl = document.getElementById("personalModeControl");
-const personalModeSelect = document.getElementById("personalModeSelect");
 const topicAgentSelect = document.getElementById("topicAgentSelect");
 const addTopicAgentBtn = document.getElementById("addTopicAgentBtn");
 const topicAgentStatus = document.getElementById("topicAgentStatus");
+const topicBackgroundStatus = document.getElementById("topicBackgroundStatus");
 const usageCounter = document.getElementById("usageCounter");
 const status = document.getElementById("status");
 const memoryStatus = document.getElementById("memoryStatus");
@@ -699,14 +689,6 @@ smartModeToggle.addEventListener("change", () => {
     localStorage.setItem("ai_hub_smart_search_enabled", String(smartModeEnabled));
 });
 
-const savedPersonalMode = localStorage.getItem("ai_hub_personal_mode");
-if (savedPersonalMode && Array.from(personalModeSelect.options).some(option => option.value === savedPersonalMode)) {
-    personalModeSelect.value = savedPersonalMode;
-}
-personalModeSelect.addEventListener("change", () => {
-    localStorage.setItem("ai_hub_personal_mode", personalModeSelect.value);
-});
-
 // Keep original dropdown labels so status labels can be rebuilt cleanly.
 Array.from(modelSelect.options).forEach(option => {
     option.dataset.baseLabel = option.textContent.trim();
@@ -776,17 +758,16 @@ function updateSearchAvailability() {
     searchControl.title = "Manual Wikipedia search is available with any selected text model.";
 }
 
-function updatePersonalModeAvailability() {
-    const available = isMyAISelected();
-    personalModeControl.classList.toggle("hidden", !available);
-    personalModeSelect.disabled = !available;
-}
-
 modelSelect.addEventListener("change", () => {
     updateSearchAvailability();
-    updatePersonalModeAvailability();
     updateUsageDisplay();
     recordRuntimeEvent("model_selected", { model: modelSelect.value }, true);
+    if (isMyAISelected() && !localModelIsReady) {
+        cachedModelRestoreStarted = false;
+        restoreCachedLocalModelOnStartup().catch(error => {
+            console.warn("Automatic Qwen load after model selection failed:", error);
+        });
+    }
 });
 
 
@@ -1048,7 +1029,6 @@ function restorePendingRequestDraft() {
     if (Array.from(modelSelect.options).some(option => option.value === draft.model)) {
         modelSelect.value = draft.model;
         updateSearchAvailability();
-        updatePersonalModeAvailability();
         updateUsageDisplay();
     }
     const attachmentNote = draft.attachmentNames && draft.attachmentNames.length
@@ -5101,6 +5081,77 @@ function makePassiveWorkId() {
         : "passive-" + Date.now() + "-" + Math.random().toString(16).slice(2);
 }
 
+
+async function enqueuePassiveTaskOnServer(task, serverTaskId) {
+    if (!task || !["learn-turn", "archive-web"].includes(String(task.kind || ""))) {
+        return { ok: false, skipped: true, reason: "Unsupported task type." };
+    }
+    const safeTask = {
+        kind: String(task.kind),
+        topicAgentId: String(task.topicAgentId || getActiveTopicAgentId()),
+        topicAgentName: String(task.topicAgentName || (getSelectedTopicAgent() || {}).name || ""),
+        model: String(task.model || LOCAL_MODEL_ID),
+        query: String(task.query || "").slice(0, 1000),
+        reply: String(task.reply || ""),
+        route: String(task.route || "general-knowledge"),
+        webQuery: String(task.webQuery || task.query || "").slice(0, 400),
+        webContext: String(task.webContext || "").slice(0, 14000),
+        searchSource: String(task.searchSource || "Public web search").slice(0, 120),
+        trainingMatches: Array.isArray(task.trainingMatches) ? task.trainingMatches.slice(0, 5) : []
+    };
+    const result = await apiRequest({
+        action: "enqueueTopicBackgroundTask",
+        taskId: String(serverTaskId || task.id || makePassiveWorkId()),
+        task: safeTask
+    }, { retry: true });
+    if (!result || result.ok !== true || result.queued !== true) {
+        throw new Error(result && result.error || "Apps Script did not confirm the server background task.");
+    }
+    if (topicBackgroundStatus) {
+        topicBackgroundStatus.textContent = result.processorAvailable
+            ? "Background AI queued · continues when tab closes"
+            : "Background work queued · waiting for Cloudflare";
+        topicBackgroundStatus.title = result.note || "The server-side organizer is processing queued topic work.";
+    }
+    return result;
+}
+
+async function persistPassiveTaskRecordLocally(task) {
+    try {
+        const db = await openChatDatabase();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readwrite");
+            tx.objectStore("passiveTasks").put(task);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error || new Error("Could not persist background task metadata."));
+            tx.onabort = () => reject(tx.error || new Error("Background task metadata write was interrupted."));
+        });
+    } catch (error) {
+        console.warn("Could not persist local background task metadata:", error);
+    }
+}
+
+async function refreshTopicBackgroundStatus() {
+    if (!topicBackgroundStatus || document.visibilityState === "hidden") return;
+    try {
+        const data = await apiRequest({ action: "topicBackgroundStatus" });
+        if (!data || data.ok !== true) throw new Error(data && data.error || "Background worker status unavailable.");
+        const counts = data.counts || {};
+        const pending = Number(counts.pending || 0) + Number(counts.retry || 0);
+        const processing = Number(counts.processing || 0);
+        const failed = Number(counts.failed || 0);
+        topicBackgroundStatus.textContent = data.processorAvailable
+            ? "Cloudflare background AI · " + processing + " working · " + pending + " queued" + (failed ? " · " + failed + " failed" : "")
+            : "Waiting for Cloudflare · " + pending + " queued" + (failed ? " · " + failed + " failed" : "");
+        topicBackgroundStatus.title = data.processorAvailable
+            ? "Apps Script runs the Cloudflare Workers AI organizer on a one-minute trigger. Cloudflare is the sole AI provider for background organization; Groq is never used by this worker."
+            : "Background tasks remain queued in Drive until CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are configured. This worker will not use Groq or another AI provider.";
+    } catch (error) {
+        topicBackgroundStatus.textContent = "Background organizer · status unavailable";
+        topicBackgroundStatus.title = String(error && error.message || error);
+    }
+}
+
 async function enqueuePassiveWorkTask(task) {
     const entry = Object.assign({
         id: makePassiveWorkId(),
@@ -5123,6 +5174,25 @@ async function enqueuePassiveWorkTask(task) {
         console.warn("Persistent passive queue unavailable; keeping this task in memory:", error);
         passiveWorkMemoryFallback.push(entry);
     }
+
+    // Mirror the organizer task to Drive-backed Apps Script storage. The
+    // time-trigger worker can continue after the browser tab closes. Personal
+    // Memory tasks are stored privately and are never sent to an external classifier.
+    try {
+        const queued = await enqueuePassiveTaskOnServer(entry, entry.id);
+        entry.serverQueued = true;
+        entry.serverTaskId = String(queued.taskId || entry.id);
+        entry.serverTaskKind = String(entry.kind || "");
+        await persistPassiveTaskRecordLocally(entry);
+    } catch (serverQueueError) {
+        entry.serverQueued = false;
+        console.warn("Server background queue unavailable; browser-local fallback will handle this task while AI Hub is open:", serverQueueError);
+        if (topicBackgroundStatus) {
+            topicBackgroundStatus.textContent = "Drive queue unavailable · tab must stay open";
+            topicBackgroundStatus.title = "The server-side Drive queue could not be reached. The browser may keep retrying while this tab stays open; Cloudflare remains the only AI organizer. " + String(serverQueueError && serverQueueError.message || serverQueueError);
+        }
+    }
+
     schedulePassiveWorkDrain(3500);
     return entry.id;
 }
@@ -5152,29 +5222,66 @@ async function getNextPassiveWorkTask() {
 
 async function updatePassiveWorkTask(task) {
     if (!task || !task.id) return;
+    let merged = Object.assign({}, task);
+    try {
+        const db = await openChatDatabase();
+        const existing = await new Promise((resolve, reject) => {
+            const tx = db.transaction("passiveTasks", "readonly");
+            const request = tx.objectStore("passiveTasks").get(task.id);
+            request.onsuccess = () => resolve(request.result || null);
+            request.onerror = () => reject(request.error || new Error("Could not read existing background task."));
+        });
+        if (existing) merged = Object.assign({}, existing, task);
+    } catch (readError) {
+        const existing = passiveWorkMemoryFallback.find(item => item.id === task.id);
+        if (existing) merged = Object.assign({}, existing, task);
+    }
+
+    // If an archive-only item is upgraded to a completed-answer item, enqueue
+    // a second server task. The archive may already have been claimed/completed.
+    if (merged.serverQueued) {
+        const upgradeFromArchive = merged.kind === "learn-turn";
+        const serverId = upgradeFromArchive
+            ? String(merged.id) + "-learn"
+            : String(merged.serverTaskId || merged.id);
+        try {
+            const queued = await enqueuePassiveTaskOnServer(merged, serverId);
+            merged.serverQueued = true;
+            merged.serverTaskId = String(queued.taskId || serverId);
+            merged.serverTaskKind = String(merged.kind || "");
+        } catch (serverError) {
+            merged.serverQueued = false;
+            console.warn("Could not upgrade the Drive-backed background task; keeping local fallback:", serverError);
+        }
+    } else {
+        // A learn-turn updated from an archive task always gets its own server ID.
+        // The earlier archive task may already have been claimed by the one-minute worker.
+        try {
+            const serverId = merged.kind === "learn-turn" ? String(merged.id) + "-learn" : merged.id;
+            const queued = await enqueuePassiveTaskOnServer(merged, serverId);
+            merged.serverQueued = true;
+            merged.serverTaskId = String(queued.taskId || serverId);
+            merged.serverTaskKind = String(merged.kind || "");
+        } catch (_) {
+            merged.serverQueued = false;
+        }
+    }
+
     try {
         const db = await openChatDatabase();
         await new Promise((resolve, reject) => {
             const tx = db.transaction("passiveTasks", "readwrite");
-            const store = tx.objectStore("passiveTasks");
-            const getRequest = store.get(task.id);
-            getRequest.onsuccess = () => {
-                // Preserve retry counters, creation time and archive metadata
-                // when an archive-only item becomes a complete chat task.
-                store.put(Object.assign({}, getRequest.result || {}, task));
-            };
-            getRequest.onerror = () => reject(getRequest.error || new Error("Could not read background work before updating it."));
+            tx.objectStore("passiveTasks").put(merged);
             tx.oncomplete = resolve;
             tx.onerror = () => reject(tx.error || new Error("Could not update background task."));
-            tx.onabort = () => reject(tx.error || new Error("Background work update was interrupted."));
+            tx.onabort = () => reject(tx.error || new Error("Background task update was interrupted."));
         });
     } catch (error) {
-        const index = passiveWorkMemoryFallback.findIndex(item => item.id === task.id);
-        if (index >= 0) passiveWorkMemoryFallback[index] = Object.assign({}, passiveWorkMemoryFallback[index], task);
-        else passiveWorkMemoryFallback.push(task);
+        const index = passiveWorkMemoryFallback.findIndex(item => item.id === merged.id);
+        if (index >= 0) passiveWorkMemoryFallback[index] = merged;
+        else passiveWorkMemoryFallback.push(merged);
     }
-}
-async function deletePassiveWorkTask(taskId) {
+}async function deletePassiveWorkTask(taskId) {
     if (!taskId) return;
     try {
         const db = await openChatDatabase();
@@ -5200,6 +5307,11 @@ function schedulePassiveWorkDrain(delayMs = 5000) {
 
 async function processPassiveWorkTask(task) {
     if (!task || !["learn-turn", "archive-web"].includes(task.kind)) throw new Error("Unknown background task type.");
+    if (task.serverQueued === true) {
+        // The Drive-backed Apps Script trigger owns this task now. It can
+        // finish with the tab closed, so do not duplicate it in the browser.
+        return;
+    }
 
     // Web evidence is queued as soon as retrieval finishes. If generation later
     // fails or the tab closes, this archive-only task still survives and runs.
@@ -5268,7 +5380,7 @@ async function processPassiveWorkTask(task) {
             if (learned.newTopicCreated && topicAgentStatus) topicAgentStatus.textContent = "New topic AI added: " + String(learned.newTopicName || learned.topicAgent || "New topic");
         }
         if (memoryStatus && !isSending) {
-            const label = learned.classified ? "Background: knowledge organized" : "Background: fallback categories saved";
+            const label = learned.classified ? "Background: Cloudflare organized knowledge" : "Background: no external classification required";
             memoryStatus.innerText = label + (Number(learned.updated || 0) ? " · " + Number(learned.updated) + " records" : "");
             memoryStatus.className = "text-xs bg-blue-900/30 text-blue-300 px-3 py-2 rounded-full";
         }
@@ -5910,7 +6022,7 @@ async function apiRequest(payload, options = {}) {
     const retryableActions = new Set([
         "processorPlan", "processorEvidenceReview", "smartWebSearch", "smartPrepare",
         "fastReplyContext", "fastWikipediaSearch", "localModelContext", "hostedChat",
-        "extractAttachmentText"
+        "extractAttachmentText", "enqueueTopicBackgroundTask", "topicBackgroundStatus"
     ]);
     const maxAttempts = options.retry === false || !retryableActions.has(action) ? 1 : 2;
     const backgroundActions = new Set(["status", "logClientEvents"]);
@@ -6703,22 +6815,25 @@ async function restoreCachedLocalModelOnStartup() {
         if (!savedMarker) {
             cacheReport = await verifyLocalModelCache();
             updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-            if (!cacheReport.pipelineCached && !(cacheReport.modelEntries > 0)) {
-                activeModelLabel.textContent = "My AI files not saved yet · select Load / Save My AI once";
-                return;
+            // No cache is expected on the first visit. Start the normal Qwen load;
+            // Transformers.js downloads the model once and stores it in this cache.
+            if (cacheReport.pipelineCached || Number(cacheReport.modelEntries || 0) > 0) {
+                setLocalModelSavedMarker(cacheReport, localModelStorageReport);
+            } else if (localModelStorageLabel) {
+                localModelStorageLabel.textContent = "First-use model download · caching automatically";
+                localModelStorageLabel.className = "text-yellow-300";
             }
-            setLocalModelSavedMarker(cacheReport, localModelStorageReport);
         } else {
             updateLocalModelStorageLabel(localModelStorageReport, { pipelineCached: true, cacheKey: savedMarker.cacheKey || LOCAL_MODEL_CACHE_NAME, supported: true });
         }
 
-        activeModelLabel.textContent = savedMarker ? "Restoring your saved Qwen model…" : "Restoring Qwen from this browser's cache…";
+        activeModelLabel.textContent = savedMarker ? "Restoring saved Qwen model…" : ((cacheReport && !cacheReport.pipelineCached && !cacheReport.modelEntries) ? "First-time Qwen setup · downloading and caching…" : "Restoring Qwen from this browser's cache…");
         loadLocalModelBtn.textContent = "Restoring My AI…";
-        setStatus("Restoring My AI from local cache", "text-yellow-300");
+        setStatus(savedMarker ? "Restoring My AI from device cache" : "Preparing My AI automatically", "text-yellow-300");
         let restored;
         try {
             restored = await ensureLocalModelLoaded(detail => {
-                activeModelLabel.textContent = "Restoring from saved cache · " + detail;
+                activeModelLabel.textContent = "Preparing My AI · " + detail;
             });
         } catch (firstError) {
             // One automatic clean retry. The worker is rebuilt with CPU/WASM so a
@@ -6733,7 +6848,7 @@ async function restoreCachedLocalModelOnStartup() {
             localModelLoadPromise = null;
             if (localModelWorkerUrl) { try { URL.revokeObjectURL(localModelWorkerUrl); } catch (_) {} localModelWorkerUrl = ""; }
             restored = await ensureLocalModelLoaded(detail => {
-                activeModelLabel.textContent = "Automatic restore retry · " + detail;
+                activeModelLabel.textContent = "Automatic load retry · " + detail;
             }, { forceWasm: true });
         }
         activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · restored";
@@ -6742,14 +6857,14 @@ async function restoreCachedLocalModelOnStartup() {
         const verified = await verifyLocalModelCache();
         updateLocalModelStorageLabel(localModelStorageReport, verified);
         if (verified.pipelineCached || verified.modelEntries > 0) setLocalModelSavedMarker(verified, localModelStorageReport);
-        setStatus("My AI restored automatically", "text-green-400");
-        recordRuntimeEvent("local_model_restored_from_cache", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", savedOnceMarker: Boolean(savedMarker), cachedBeforeLoad: restored.cached === true }, true);
+        setStatus("My AI ready automatically", "text-green-400");
+        recordRuntimeEvent("local_model_auto_ready", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", savedOnceMarker: Boolean(savedMarker), cachedBeforeLoad: restored.cached === true, firstUseDownload: !savedMarker && !(cacheReport && (cacheReport.pipelineCached || cacheReport.modelEntries > 0)) }, true);
     } catch (error) {
         cachedModelRestoreStarted = false;
         activeModelLabel.textContent = "Automatic Qwen restore failed · will retry when online";
         loadLocalModelBtn.textContent = "Retry My AI Restore";
         setStatus("My AI restore failed", "text-red-400");
-        showFailoverNotification("AI Hub tried twice to restore your saved model but could not finish. Your saved-once marker and cached files were kept. It will try again when the browser reconnects; details: " + String(error && error.message || error), "error");
+        showFailoverNotification("AI Hub could not finish loading My AI. The cache and saved-model marker were preserved; it will retry when the browser reconnects or when My AI is selected again. Details: " + String(error && error.message || error), "error");
     } finally {
         loadLocalModelBtn.disabled = false;
     }
@@ -7499,7 +7614,7 @@ async function handleSendOnce() {
     recordRuntimeEvent("message_started", { model: selectedModel, topicAgent: (getSelectedTopicAgent() || {}).name || "unknown", smartSearch: smartModeToggle.checked, fastReply: fastMode, attachmentCount: attachmentsToSend.length }, !instantSocialCandidate);
     const manualSearchRequested = searchToggle.checked && !fastMode;
     const smartMode = smartModeToggle.checked && !fastMode;
-    const personalMode = isPersonalAI(selectedModel) ? personalModeSelect.value : "general";
+    const personalMode = "general";
     const loadingMessage = appendMessage("assistant", "Preparing your request...");
     const requestProgress = createAssistantProgressTracker(
         loadingMessage,
@@ -7923,7 +8038,7 @@ async function handleSendOnce() {
         }
 
             // One bounded evidence-gap review is available after retrieval. It
-            // sends only a short public/non-personal source summary to Cloudflare/Groq;
+            // sends only a short public/non-personal source summary to Cloudflare;
             // personal memory and saved chat history are never included.
             const allowEvidenceReview = Boolean(!fastMode && (smartMode || manualSearchRequested || explicitlyRequestedPublicSearch || requestLooksLikeWebResearch(text)) &&
                 !driveRouteIsPersonal && processorPlan && processorPlan.smartSearch &&
@@ -8000,9 +8115,9 @@ async function handleSendOnce() {
 
         const writingLabel = fastMode
             ? "⚡ Fast Reply: preparing a short answer..."
-            : ((personalMode === "coding" || isLikelyCodingRequest(text))
-            ? (isPersonalAI(selectedModel) ? "Writing code locally..." : "Preparing a code response...")
-            : (personalMode === "research" ? "Preparing a research answer..." : (isPersonalAI(selectedModel) ? "Thinking on this device..." : "Preparing the selected backup model...")));
+            : (isLikelyCodingRequest(text)
+                ? (isPersonalAI(selectedModel) ? "Writing code for the selected Topic AI..." : "Preparing a code response...")
+                : (requestLooksLikeWebResearch(text) ? "Preparing a research answer..." : (isPersonalAI(selectedModel) ? "Thinking with the selected Topic AI..." : "Preparing the selected backup model...")));
         updateRequestProgress(writingLabel, "Preparing the RAM-adjusted context for the selected model.");
 
         if (Object.keys(clientMediaReports).length || mediaMemoryContext) {
@@ -8034,7 +8149,7 @@ async function handleSendOnce() {
         let data;
         if (fastMode || isPersonalAI(selectedModel)) {
             const attachmentLooksLikeCode = attachmentsForProcessing.some(item => item.kind === "code" || /\.(html?|js|mjs|gs|css|py|ts|json)$/i.test(String(item.name || "")));
-            const codingWorkload = personalMode === "coding" || isLikelyCodingRequest(text) || attachmentLooksLikeCode;
+            const codingWorkload = isLikelyCodingRequest(text) || attachmentLooksLikeCode;
             const allocationTaskText = codingWorkload ? "Implement code change: " + text : text;
             const localBudget = getEffectiveLocalContextBudget(allocationTaskText);
             const plannedBudget = processorPlan && processorPlan.tokenBudget ? processorPlan.tokenBudget : {};
@@ -8676,7 +8791,7 @@ function getTopicAgentPlannerDescriptor() {
     if (!agent) return null;
     const paths = [];
     function walk(nodes, prefix, depth) {
-        if (!Array.isArray(nodes) || depth > 6 || paths.length >= 60) return;
+        if (!Array.isArray(nodes) || depth > 64 || paths.length >= 250) return;
         nodes.forEach(node => {
             if (paths.length >= 60) return;
             const name = String(node && node.name || "").trim();
@@ -8691,7 +8806,7 @@ function getTopicAgentPlannerDescriptor() {
 }
 
 function countTopicNodes(nodes, depth = 0) {
-    if (depth > 8) return 0;
+    if (depth > 64) return 0;
     return (Array.isArray(nodes) ? nodes : []).reduce((sum, node) => sum + 1 + countTopicNodes(node.children, depth + 1), 0);
 }
 
@@ -8826,6 +8941,24 @@ topicAgentSelect && topicAgentSelect.addEventListener("change", () => changeActi
 }));
 addTopicAgentBtn && addTopicAgentBtn.addEventListener("click", createTopicAgentFromUI);
 
+// The server-side organizer can create top-level Topic AIs while this page is
+// idle or closed. Refresh the list when the page is visible so the new AI appears
+// automatically in the selector without requiring a manual "+ Topic" action.
+let topicAgentRefreshBusy = false;
+setInterval(async () => {
+    if (document.visibilityState === "hidden" || isSending || topicAgentRefreshBusy) return;
+    topicAgentRefreshBusy = true;
+    try {
+        await refreshTopicAgents({ preserveSelection: true });
+        await refreshTopicBackgroundStatus();
+    } catch (error) {
+        console.warn("Background topic selector refresh failed:", error);
+    } finally {
+        topicAgentRefreshBusy = false;
+    }
+}, 90000);
+
+
 // ====================================================
 // 16. TRAINING PANEL CONTROLS
 // ====================================================
@@ -8896,33 +9029,30 @@ function scheduleCachedLocalModelRestore() {
     if (localModelStartupRestoreScheduled) return;
     localModelStartupRestoreScheduled = true;
     const attempt = () => {
-        if (localModelStartupRestoreCancelledForSession) return;
+        if (localModelStartupRestoreCancelledForSession || !isMyAISelected() || localModelIsReady) return;
         if (isSending || document.visibilityState === "hidden" || (userInput && userInput.value.trim())) {
-            setTimeout(attempt, 5000);
+            setTimeout(attempt, 3000);
             return;
         }
-        restoreCachedLocalModelOnStartup().catch(error => console.warn("Automatic local model restore did not complete:", error));
+        restoreCachedLocalModelOnStartup().catch(error => console.warn("Automatic local model load did not complete:", error));
     };
-    if ("requestIdleCallback" in window) {
-        window.requestIdleCallback(() => setTimeout(attempt, 12000), { timeout: 20000 });
-    } else {
-        setTimeout(attempt, 15000);
-    }
+    // Render the UI and initialize Drive/chat selectors first; then begin loading
+    // without requiring a manual click or a previous saved-once marker.
+    setTimeout(attempt, 2500);
 }
 scheduleCachedLocalModelRestore();
 window.addEventListener("online", () => {
-    if (getLocalModelSavedMarker() && !localModelIsReady && !isSending) {
+    if (isMyAISelected() && !localModelIsReady && !isSending) {
         cachedModelRestoreStarted = false;
-        setTimeout(() => restoreCachedLocalModelOnStartup().catch(error => console.warn("Online Qwen restore retry failed:", error)), 1200);
+        setTimeout(() => restoreCachedLocalModelOnStartup().catch(error => console.warn("Online Qwen auto-load retry failed:", error)), 1200);
     }
 });
 flushRuntimeEventQueue();
 updateUsageDisplay();
 updateAlertButtons();
 updateSearchAvailability();
-updatePersonalModeAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
-initializeTopicAgents().finally(() => initializeLocalChats()).then(() => schedulePassiveWorkDrain(9000)).catch(error => console.warn("AI Hub startup was delayed:", error));
+initializeTopicAgents().finally(() => initializeLocalChats()).then(() => { refreshTopicBackgroundStatus().catch(() => {}); schedulePassiveWorkDrain(9000); }).catch(error => console.warn("AI Hub startup was delayed:", error));
 restorePendingRequestDraft();
 refreshServerStatus().finally(scheduleStatusPolling);
 
