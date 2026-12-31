@@ -322,7 +322,7 @@
 
     </div>
 <div class="mt-2 text-xs text-blue-300">
-Selected model: <span id="activeModelLabel">My AI will load automatically · Qwen 2.5 0.5B Q4</span> · <span id="localModelStorageLabel" title="Shows whether the local model files were found in this browser's persistent cache">Model save: not checked</span>
+Selected model: <span id="activeModelLabel">My AI restores automatically in the background · Qwen 2.5 0.5B</span> · <span id="localModelStorageLabel" title="Shows whether the local model files were found in this browser's persistent cache">Model cache: automatic restore enabled</span>
     </div>
 </header>
 
@@ -517,6 +517,13 @@ const attachBtn = document.getElementById("attachBtn");
 const attachmentList = document.getElementById("attachmentList");
 const requestRecoveryPanel = document.getElementById("requestRecoveryPanel");
 const modelSelect = document.getElementById("modelSelect");
+const MODEL_ENGINE_PREFERENCE_KEY = "ai_hub_preferred_model_engine_v1";
+try {
+    const savedEngine = localStorage.getItem(MODEL_ENGINE_PREFERENCE_KEY);
+    if (savedEngine && Array.from(modelSelect.options).some(option => option.value === savedEngine)) {
+        modelSelect.value = savedEngine;
+    }
+} catch (_) {}
 const searchToggle = document.getElementById("searchToggle");
 const searchControl = document.getElementById("searchControl");
 const smartModeToggle = document.getElementById("smartModeToggle");
@@ -779,12 +786,10 @@ function updateSearchAvailability() {
 modelSelect.addEventListener("change", () => {
     updateSearchAvailability();
     updateUsageDisplay();
+    try { localStorage.setItem(MODEL_ENGINE_PREFERENCE_KEY, modelSelect.value); } catch (_) {}
     recordRuntimeEvent("model_selected", { model: modelSelect.value }, true);
     if (isMyAISelected() && !localModelIsReady) {
-        cachedModelRestoreStarted = false;
-        restoreCachedLocalModelOnStartup().catch(error => {
-            console.warn("Automatic Qwen load after model selection failed:", error);
-        });
+        requestLocalModelAutoRestore("model selected");
     }
 });
 
@@ -6870,19 +6875,61 @@ function inspectDegenerateAIOutput(value) {
     return "";
 }
 
-function assertUsableAIOutput(value, sourceLabel) {
+function getLastUserPromptText(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    for (let i = list.length - 1; i >= 0; i--) {
+        const message = list[i];
+        if (!message || message.role !== "user") continue;
+        const content = message.content;
+        if (typeof content === "string") return content.slice(0, 12000);
+        if (Array.isArray(content)) return content.map(part => typeof part === "string" ? part : (part && (part.text || part.content) || "")).join("\n").slice(0, 12000);
+    }
+    return "";
+}
+
+function inspectMalformedMetaOutput(value, requestText) {
+    const raw = String(value || "").trim();
+    if (raw.length < 80) return "";
+    const prompt = String(requestText || "");
+    const promptRequestsUppercase = /\b(uppercase|all caps|capital letters|capitalise|capitalize|shout in caps)\b/i.test(prompt);
+    const looksLikeCode = /```|<\/?[a-z][^>]*>|(?:^|\n)\s*(?:const|let|var|function|class|import|export|def|async)\s+[\w$]+|\b(?:SELECT|INSERT INTO|CREATE TABLE)\b/i.test(raw);
+    const letters = raw.match(/[A-Za-z]/g) || [];
+    if (!promptRequestsUppercase && !looksLikeCode && letters.length >= 80) {
+        const uppercase = letters.filter(ch => ch === ch.toUpperCase() && ch !== ch.toLowerCase()).length;
+        const uppercaseRatio = uppercase / letters.length;
+        if (uppercaseRatio >= 0.82) return "unexpected all-uppercase prose";
+    }
+
+    const lower = raw.toLowerCase();
+    const metaLeakPatterns = [
+        /\b(?:worked|working) on answerings?\b/,
+        /\b(?:current|given) specific (?:audience|aidence|discipline)\b/,
+        /\bwithin this focus\b/,
+        /\bunable to provide an alternative response\b/,
+        /\b(?:based on|following) the given information or following instructions\b/,
+        /\b(?:the model|the ai) (?:should|must) answer the current\b/
+    ];
+    if (metaLeakPatterns.some(pattern => pattern.test(lower))) return "instruction-shaped or malformed meta-response";
+
+    const simpleGreeting = /^(?:\s)*(?:hey|hi|hello|yo|sup|what'?s up|howdy|good morning|good afternoon|good evening)(?:[\s,.!?]+(?:there|sup|what'?s up|how are you|how'?s it going))?[\s.!?]*$/i.test(prompt);
+    if (simpleGreeting && raw.length > 260) return "disproportionately long response to a simple greeting";
+    return "";
+}
+
+function assertUsableAIOutput(value, sourceLabel, requestText) {
     const text = String(value || "");
-    const reason = inspectDegenerateAIOutput(text);
+    const reason = inspectDegenerateAIOutput(text) || inspectMalformedMetaOutput(text, requestText);
     if (reason) {
-        const error = new Error((sourceLabel || "The selected AI") + " produced malformed repetitive output (" + reason + "). AI Hub discarded it before saving or displaying it. One clean retry will be attempted where supported.");
-        error.code = "AI_RESPONSE_DEGENERATE";
+        const error = new Error((sourceLabel || "The selected AI") + " produced malformed or off-task output (" + reason + "). AI Hub discarded it before saving or displaying it. One clean retry will be attempted where supported.");
+        error.code = reason.includes("repetitive") || reason.includes("token") || reason.includes("letter stream") || reason.includes("character sequence")
+            ? "AI_RESPONSE_DEGENERATE" : "AI_RESPONSE_MALFORMED";
         error.degeneration = reason;
         throw error;
     }
     return text;
 }
 
-function extractReply(data) {
+function extractReply(data, requestText) {
     if (data.error) {
         throw new Error(typeof data.error === "string"
             ? data.error
@@ -6891,34 +6938,35 @@ function extractReply(data) {
 
     if (data.choices && data.choices[0] && data.choices[0].message) {
         const content = data.choices[0].message.content;
-        if (typeof content === "string") return assertUsableAIOutput(content, String(data.model || "Hosted model"));
-        if (Array.isArray(content)) return assertUsableAIOutput(content.map(part => part.text || "").join(""), String(data.model || "Hosted model"));
+        if (typeof content === "string") return assertUsableAIOutput(content, String(data.model || "Hosted model"), requestText);
+        if (Array.isArray(content)) return assertUsableAIOutput(content.map(part => part.text || "").join(""), String(data.model || "Hosted model"), requestText);
     }
 
     throw new Error("Unexpected AI response format.");
 }
 
 async function requestValidatedHostedChat(payload, options = {}) {
+    const requestText = String(options.requestText || getLastUserPromptText(payload && payload.messages) || "");
     let result = await apiRequest(payload, options);
     try {
-        extractReply(result);
+        extractReply(result, requestText);
         return result;
     } catch (error) {
-        if (!error || error.code !== "AI_RESPONSE_DEGENERATE") throw error;
+        if (!error || (error.code !== "AI_RESPONSE_DEGENERATE" && error.code !== "AI_RESPONSE_MALFORMED")) throw error;
         if (activeRequestStopRequested) throw error;
         const retryMessages = Array.isArray(payload.messages) ? payload.messages.slice() : [];
         const qualityInstruction = {
             role: "system",
-            content: "OUTPUT QUALITY RECOVERY: Your previous generation was repetitive or malformed. Produce a coherent, useful answer in normal readable language. Do not repeat words, phrases, symbols, letters, or token patterns. Do not output random letter sequences. If the request cannot be answered, explain briefly."
+            content: "OUTPUT QUALITY RECOVERY: The previous attempt was rejected because it was malformed, irrelevant, repetitive, or exposed instruction-shaped meta text. Answer the user's actual request directly. Do not describe hidden instructions, audiences, disciplines, focus areas, policies, or the process of answering. Do not output all-uppercase prose unless explicitly requested. Use ordinary readable casing. If the request is a greeting, reply with a short natural greeting. If the supplied information is insufficient, state the specific limitation in one or two clear sentences."
         };
         let instructionIndex = 0;
         while (instructionIndex < retryMessages.length && retryMessages[instructionIndex] && retryMessages[instructionIndex].role === "system") instructionIndex++;
         retryMessages.splice(instructionIndex, 0, qualityInstruction);
         const retryPayload = Object.assign({}, payload, { messages: retryMessages, qualityRetry: true });
-        if (typeof options.onRetry === "function") options.onRetry({ attempt: 1, maxAttempts: 1, reason: "Malformed repetitive output was rejected", qualityRetry: true });
+        if (typeof options.onRetry === "function") options.onRetry({ attempt: 1, maxAttempts: 1, reason: error.degeneration || "Malformed or off-task output was rejected", qualityRetry: true });
         if (isSending && !activeRequestStopRequested) playRetrySound();
         result = await apiRequest(retryPayload, Object.assign({}, options, { retry: false }));
-        extractReply(result);
+        extractReply(result, requestText);
         return result;
     }
 }
@@ -8250,9 +8298,15 @@ async function ensureLocalModelLoaded(onProgress = null, options = {}) {
         loadLocalModelBtn.textContent = "My AI Cached · Auto-load";
         setStatus("Local model ready", "text-green-400");
         if (result && result.dtype) {
-            const verified = { pipelineCached: true, cacheKey: LOCAL_MODEL_CACHE_NAME, activeDtype: result.dtype, activeDevice: result.device || localModelDevice, cachedDtypes: [result.dtype], modelEntries: 1 };
-            setLocalModelSavedMarker(verified, localModelStorageReport);
-            updateLocalModelStorageLabel(localModelStorageReport, verified);
+            // Record the successful variant for automatic restoration, but do not
+            // claim cache verification here. The asynchronous cache check in the
+            // startup restore path confirms the files separately.
+            const provisional = { pipelineCached: false, cacheKey: LOCAL_MODEL_CACHE_NAME, activeDtype: result.dtype, activeDevice: result.device || localModelDevice, cachedDtypes: [], modelEntries: 0 };
+            setLocalModelSavedMarker(provisional, localModelStorageReport);
+            if (localModelStorageLabel) {
+                localModelStorageLabel.textContent = "Qwen loaded · browser cache verification running";
+                localModelStorageLabel.className = "text-yellow-300";
+            }
         }
         recordRuntimeEvent("local_model_loaded", { model: result.model || LOCAL_MODEL_LABEL, device: result.device, cached: Boolean(result.cached), contextTokens: getEffectiveLocalContextBudget().inputTokens }, true);
         return result;
@@ -8336,81 +8390,161 @@ async function rebuildLocalModelWorkerAfterMemoryPressure(onProgress, priorDevic
 }
 
 let cachedModelRestoreStarted = false;
-async function restoreCachedLocalModelOnStartup() {
-    if (cachedModelRestoreStarted || localModelIsReady) return;
-    cachedModelRestoreStarted = true;
-    const savedMarker = getLocalModelSavedMarker();
-    try {
-        // Ask for persistent storage before touching cached weights. A saved-once
-        // marker means we should try the same Transformers.js cache on every refresh,
-        // even if a cache-inspection API temporarily reports a false negative.
-        localModelStorageReport = await requestPersistentModelStorage();
-        let cacheReport = null;
-        if (!savedMarker) {
-            cacheReport = await verifyLocalModelCache();
-            updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
-            // No cache is expected on the first visit. Start the normal Qwen load;
-            // Transformers.js downloads the model once and stores it in this cache.
-            if (cacheReport.pipelineCached || Number(cacheReport.modelEntries || 0) > 0) {
-                setLocalModelSavedMarker(cacheReport, localModelStorageReport);
-            } else if (localModelStorageLabel) {
-                localModelStorageLabel.textContent = "First-use model download · caching automatically";
-                localModelStorageLabel.className = "text-yellow-300";
-            }
-        } else {
-            updateLocalModelStorageLabel(localModelStorageReport, { pipelineCached: true, cacheKey: savedMarker.cacheKey || LOCAL_MODEL_CACHE_NAME, supported: true });
-        }
+let cachedModelRestorePromise = null;
+let localModelAutoRestoreRetryCount = 0;
+let localModelAutoRestoreRetryTimer = null;
+const MAX_LOCAL_MODEL_AUTO_RESTORE_RETRIES = 3;
 
-        activeModelLabel.textContent = savedMarker ? "Restoring saved Qwen model…" : ((cacheReport && !cacheReport.pipelineCached && !cacheReport.modelEntries) ? "First-time Qwen setup · downloading and caching…" : "Restoring Qwen from this browser's cache…");
-        loadLocalModelBtn.textContent = "Restoring My AI…";
-        setStatus(savedMarker ? "Restoring My AI from device cache" : "Preparing My AI automatically", "text-yellow-300");
-        let restored;
-        try {
-            restored = await ensureLocalModelLoaded(detail => {
-                activeModelLabel.textContent = "Preparing My AI · " + detail;
-            });
-        } catch (firstError) {
-            // Session allocation errors already tried the selected low-memory
-            // WebGPU/WASM variants inside the worker. Rebooting the worker here
-            // would repeat the same allocation and can make memory pressure worse.
-            if (isLocalModelAllocationFailure(firstError)) throw firstError;
-            // For non-memory startup failures, one clean worker retry can recover
-            // from a stale WebGPU context. The worker itself chooses q8 for WASM.
-            console.warn("First automatic Qwen restore attempt failed; retrying with the CPU/WASM backend:", firstError);
-            if (localModelIsReady && localModelWorker) {
-                // A cache-status or nonfatal startup check must never destroy a
-                // working inference session. Reuse the already-loaded pipeline.
-                restored = { device: localModelDevice || "wasm", dtype: getLocalModelSavedMarker() && getLocalModelSavedMarker().dtype || "quantized", model: "onnx-community/Qwen2.5-0.5B-Instruct", cached: true };
-            } else {
-                // Retry in the existing worker. A worker rebuild is necessary
-                // only if the browser already reported that the worker crashed.
-                restored = await ensureLocalModelLoaded(detail => {
-                    activeModelLabel.textContent = "Automatic CPU/WASM recovery · " + detail;
-                }, { forceWasm: true });
-            }
-        }
-        activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · " + String(restored.dtype || "quantized") + " · restored";
-        loadLocalModelBtn.textContent = "My AI Cached · Auto-load";
-        localModelStorageReport = await requestPersistentModelStorage();
-        const markerAfterLoad = getLocalModelSavedMarker();
-        updateLocalModelStorageLabel(localModelStorageReport, {
-            pipelineCached: Boolean(markerAfterLoad),
-            modelEntries: markerAfterLoad ? 1 : 0,
-            cacheKey: LOCAL_MODEL_CACHE_NAME,
-            cachedDtypes: markerAfterLoad ? [markerAfterLoad.dtype] : []
-        });
-        setStatus("My AI ready automatically", "text-green-400");
-        recordRuntimeEvent("local_model_auto_ready", { model: restored.model || LOCAL_MODEL_LABEL, device: restored.device || "wasm", savedOnceMarker: Boolean(savedMarker), cachedBeforeLoad: restored.cached === true, firstUseDownload: !savedMarker && !(cacheReport && (cacheReport.pipelineCached || cacheReport.modelEntries > 0)) }, true);
-    } catch (error) {
-        cachedModelRestoreStarted = false;
-        activeModelLabel.textContent = "Automatic Qwen restore failed · will retry when online";
-        loadLocalModelBtn.textContent = "Retry My AI Restore";
-        setStatus("My AI restore failed", "text-red-400");
-        const loadFailureDetail = String(error && error.message || error);
-        showFailoverNotification("AI Hub could not finish loading My AI. The cache and saved-model marker were preserved. " + (/worker stopped unexpectedly|workercrash|WASM|ONNX|Transformers\.js/i.test(loadFailureDetail) ? "The runtime failure has been identified as a worker/runtime initialization problem; AI Hub will use the CPU/WASM recovery path on the next explicit retry. " : "AI Hub will retry after the browser reconnects or when My AI is selected again. ") + "Details: " + loadFailureDetail, "error");
-    } finally {
-        loadLocalModelBtn.disabled = false;
+function scheduleLocalModelAutoRestoreRetry(reason, error) {
+    if (!isMyAISelected() || localModelIsReady || localModelAutoRestoreRetryTimer) return;
+    if (isLocalModelAllocationFailure(error)) {
+        // Repeatedly retrying an allocation failure can worsen memory pressure.
+        activeModelLabel.textContent = "My AI needs more free memory · choose Economy and retry";
+        return;
     }
+    if (localModelAutoRestoreRetryCount >= MAX_LOCAL_MODEL_AUTO_RESTORE_RETRIES) {
+        activeModelLabel.textContent = "My AI restore paused · select My AI to retry";
+        return;
+    }
+    localModelAutoRestoreRetryCount++;
+    const delay = Math.min(60000, 5000 * Math.pow(2, localModelAutoRestoreRetryCount - 1));
+    activeModelLabel.textContent = "My AI restore will retry automatically in " + Math.round(delay / 1000) + " seconds";
+    localModelAutoRestoreRetryTimer = setTimeout(() => {
+        localModelAutoRestoreRetryTimer = null;
+        if (!isMyAISelected() || localModelIsReady || isSending || document.visibilityState === "hidden") return;
+        restoreCachedLocalModelOnStartup().catch(retryError => console.warn("Automatic Qwen restore retry failed:", retryError));
+    }, delay);
+    recordRuntimeEvent("local_model_restore_retry_scheduled", { reason: String(reason || "automatic"), attempt: localModelAutoRestoreRetryCount, delayMs: delay }, true);
+}
+
+function requestLocalModelAutoRestore(reason = "automatic") {
+    if (!isMyAISelected() || localModelIsReady) return;
+    if (localModelAutoRestoreRetryTimer) {
+        clearTimeout(localModelAutoRestoreRetryTimer);
+        localModelAutoRestoreRetryTimer = null;
+    }
+    if (isSending || document.visibilityState === "hidden") return;
+    restoreCachedLocalModelOnStartup().catch(error => {
+        console.warn("Automatic local model restoration failed (" + reason + "):", error);
+        scheduleLocalModelAutoRestoreRetry(reason, error);
+    });
+}
+
+async function restoreCachedLocalModelOnStartup() {
+    if (localModelIsReady && localModelWorker) {
+        return { device: localModelDevice, reusedSession: true, cached: true };
+    }
+    if (cachedModelRestorePromise) return cachedModelRestorePromise;
+
+    cachedModelRestoreStarted = true;
+    cachedModelRestorePromise = (async () => {
+        const savedMarker = getLocalModelSavedMarker();
+        try {
+            // Do not run a separate cache-inspection model command before loading.
+            // Transformers.js itself reads Cache Storage and downloads only missing
+            // files. This avoids initializing the runtime twice during page startup.
+            localModelStorageReport = await requestPersistentModelStorage();
+            if (localModelStorageLabel) {
+                localModelStorageLabel.textContent = savedMarker
+                    ? "Saved Qwen files · restoring from browser cache"
+                    : "First setup · downloading and caching Qwen automatically";
+                localModelStorageLabel.className = savedMarker ? "text-green-300" : "text-yellow-300";
+            }
+
+            activeModelLabel.textContent = savedMarker
+                ? "Restoring My AI from cached model files…"
+                : "Preparing My AI in the background…";
+            setStatus(savedMarker ? "Restoring My AI from browser cache" : "Preparing My AI automatically", "text-yellow-300");
+
+            // Reuse the last successful backend/dtype where possible. A new page
+            // necessarily gets a new in-memory session, but the weights remain cached.
+            let restored;
+            try {
+                restored = await ensureLocalModelLoaded(detail => {
+                    activeModelLabel.textContent = "Preparing My AI in background · " + detail;
+                }, savedMarker ? {
+                    preferredDtype: String(savedMarker.dtype || ""),
+                    preferredDevice: String(savedMarker.device || "")
+                } : {});
+            } catch (firstError) {
+                if (isLocalModelAllocationFailure(firstError)) throw firstError;
+                const text = String(firstError && firstError.message || firstError || "");
+                const workerReallyGone = !localModelWorker || /worker stopped unexpectedly|worker.*terminated|message that the page could not deserialize/i.test(text);
+                if (!workerReallyGone || /Transformers\.js could not initialize inside the model worker/i.test(text)) throw firstError;
+                // Only a confirmed dead worker is reconstructed. If the worker is
+                // still alive, ensureLocalModelLoaded() has already retried in place.
+                restored = await ensureLocalModelLoaded(detail => {
+                    activeModelLabel.textContent = "Restoring My AI · " + detail;
+                }, { forceWasm: true, preferredDtype: "q8", preferredDevice: "wasm" });
+            }
+
+            // Store the successful variant immediately. Cache verification happens
+            // after the session is ready and is advisory; it must not block chat.
+            const provisional = {
+                pipelineCached: false,
+                cacheKey: LOCAL_MODEL_CACHE_NAME,
+                activeDtype: restored.dtype || savedMarker && savedMarker.dtype || "q8",
+                activeDevice: restored.device || localModelDevice,
+                cachedDtypes: [],
+                modelEntries: 0
+            };
+            setLocalModelSavedMarker(provisional, localModelStorageReport);
+            activeModelLabel.textContent = LOCAL_MODEL_LABEL + " · " + String(restored.device || "wasm").toUpperCase() + " · ready";
+            setStatus("My AI ready automatically", "text-green-400");
+            localModelAutoRestoreRetryCount = 0;
+            recordRuntimeEvent("local_model_auto_ready", {
+                model: restored.model || LOCAL_MODEL_LABEL,
+                device: restored.device || localModelDevice,
+                dtype: restored.dtype || "unknown",
+                restoredFromSavedVariant: Boolean(savedMarker),
+                reusedSession: Boolean(restored.reusedSession)
+            }, true);
+
+            // Confirm the persistent files in the background. If the browser has
+            // evicted them, Transformers.js will repopulate its cache on the next
+            // load; do not block an already-usable model on this diagnostic.
+            setTimeout(async () => {
+                try {
+                    const cacheReport = await verifyLocalModelCache();
+                    if (cacheReport.pipelineCached || Number(cacheReport.modelEntries || 0) > 0) {
+                        const verified = Object.assign({}, cacheReport, {
+                            activeDtype: restored.dtype || provisional.activeDtype,
+                            activeDevice: restored.device || localModelDevice,
+                            cacheKey: LOCAL_MODEL_CACHE_NAME
+                        });
+                        setLocalModelSavedMarker(verified, localModelStorageReport);
+                        updateLocalModelStorageLabel(localModelStorageReport, verified);
+                    } else {
+                        updateLocalModelStorageLabel(localModelStorageReport, cacheReport);
+                        if (localModelStorageLabel) localModelStorageLabel.title += " The live model loaded successfully; cache verification was inconclusive, so the next startup may need to fetch missing files.";
+                    }
+                } catch (cacheError) {
+                    console.warn("Qwen loaded, but background cache verification failed:", cacheError);
+                }
+            }, 100);
+            return restored;
+        } catch (error) {
+            cachedModelRestoreStarted = false;
+            activeModelLabel.textContent = isLocalModelAllocationFailure(error)
+                ? "My AI needs more free memory · lower RAM mode"
+                : "My AI restore failed · automatic retry scheduled";
+            setStatus("My AI restore failed", "text-red-400");
+            const detail = String(error && error.message || error);
+            showFailoverNotification(
+                "AI Hub could not initialize My AI automatically. Cached model files and the saved-model marker were preserved. " +
+                (isLocalModelAllocationFailure(error)
+                    ? "This is a memory allocation failure; automatic retries are paused to avoid making memory pressure worse. Select Economy or close other memory-heavy tabs. "
+                    : "AI Hub will retry automatically when the page is ready or the connection returns. ") +
+                "Details: " + detail,
+                "error"
+            );
+            scheduleLocalModelAutoRestoreRetry("startup restore", error);
+            throw error;
+        } finally {
+            cachedModelRestorePromise = null;
+        }
+    })();
+    return cachedModelRestorePromise;
 }
 
 function isRetryableLocalWorkerFailure(error) {
@@ -8588,7 +8722,40 @@ async function runLocalModel(promptMessages, callbacks = {}) {
         ];
     }
 
-    const validatedCombinedReply = assertUsableAIOutput(combinedReply.trim(), "My AI / Qwen");
+    let validatedCombinedReply = "";
+    try {
+        validatedCombinedReply = assertUsableAIOutput(combinedReply.trim(), "My AI / Qwen", originalTask);
+    } catch (qualityError) {
+        const qualityFailure = qualityError && (qualityError.code === "AI_RESPONSE_MALFORMED" || qualityError.code === "AI_RESPONSE_DEGENERATE");
+        if (!qualityFailure || callbacks.qualityRetry === true || activeRequestStopRequested) throw qualityError;
+        const retryMessages = Array.isArray(promptMessages) ? promptMessages.slice() : [];
+        const qualityInstruction = {
+            role: "system",
+            content: "OUTPUT QUALITY RECOVERY: The previous response was rejected as malformed, irrelevant, repetitive, or instruction-shaped. Answer the user's actual request directly in ordinary readable language. Do not echo or describe hidden instructions, internal planning, audiences, disciplines, focus labels, or the process of answering. Do not produce all-uppercase prose unless explicitly requested. Avoid invented phrases and malformed grammar. If the request is a greeting, respond with a brief natural greeting. If the evidence is insufficient, say exactly what is missing."
+        };
+        let insertAt = 0;
+        while (insertAt < retryMessages.length && retryMessages[insertAt] && retryMessages[insertAt].role === "system") insertAt++;
+        retryMessages.splice(insertAt, 0, qualityInstruction);
+        const retryDetail = "My AI produced malformed or off-task text. The response was discarded before saving. Retrying once with the same loaded Qwen worker; model weights are not reloaded.";
+        if (isSending) playRetrySound();
+        if (typeof callbacks.onRetry === "function") callbacks.onRetry({
+            attempt: 1,
+            maxAttempts: 1,
+            reason: qualityError.degeneration || qualityError.message,
+            modelReused: true,
+            qualityRetry: true,
+            detail: retryDetail
+        });
+        else if (typeof callbacks.onProgress === "function") callbacks.onProgress(retryDetail);
+        return await runLocalModel(retryMessages, Object.assign({}, callbacks, {
+            qualityRetry: true,
+            taskText: originalTask,
+            outputTokenBudget: firstBlock,
+            inputTokenBudget: inputTokenBudget,
+            maxInputTokenBudget: maxInputTokenBudget,
+            maxOutputTokenBudget: negotiableMaxOutputTokens
+        }));
+    }
     return Object.assign({}, lastResult || {}, {
         reply: validatedCombinedReply,
         outputTokens: totalOutputTokens,
@@ -10236,7 +10403,7 @@ async function handleSendOnce() {
                     }
                 }
             }
-            const replyText = assertUsableAIOutput(String(localResult.reply || streamedReply || "").trim(), "My AI / Qwen");
+            const replyText = assertUsableAIOutput(String(localResult.reply || streamedReply || "").trim(), "My AI / Qwen", text);
             if (!replyText) throw new Error("My AI returned an empty response.");
             // The final reply and its background-save tasks are checkpointed together
             // after the passive task records have been constructed below. Saving the
@@ -10313,6 +10480,7 @@ async function handleSendOnce() {
                         messages: entry.messages,
                         knowledgeRoute: entry.driveData.smartRoute && entry.driveData.smartRoute.route || "general-knowledge"
                     }, {
+                        requestText: text,
                         onAccepted: () => markActiveRequestAccepted(getModelLabel(selectedModel) + " · " + entry.assignment.agentName),
                         onRetry: info => updateRequestProgress(entry.assignment.agentName + " request failed temporarily · retrying", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
                     });
@@ -10349,6 +10517,7 @@ async function handleSendOnce() {
                     messages: synthesisMessages,
                     knowledgeRoute: driveData.smartRoute && driveData.smartRoute.route || "general-knowledge"
                 }, {
+                    requestText: text,
                     onAccepted: () => markActiveRequestAccepted(getModelLabel(selectedModel) + " · Main AI synthesis"),
                     onRetry: info => updateRequestProgress("Main AI synthesis retry", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
                 });
@@ -10398,6 +10567,7 @@ async function handleSendOnce() {
                 messages: singleHostedMessages,
                 knowledgeRoute: driveData.smartRoute && driveData.smartRoute.route || "general-knowledge"
             }, {
+                requestText: text,
                 onAccepted: () => markActiveRequestAccepted(getModelLabel(selectedModel)),
                 onRetry: info => updateRequestProgress("Backup model request failed temporarily · retrying", "Automatic retry " + info.attempt + "/" + info.maxAttempts + ": " + info.reason)
             });
@@ -11428,31 +11598,38 @@ setInterval(() => {
 
 detectDeviceProfile();
 refreshDeviceStorageProfile();
-// Restore a cached Qwen session only after the page has been idle. This keeps
-// greetings and immediate interaction responsive instead of competing with a
-// background WASM model load as soon as the page opens.
 let localModelStartupRestoreScheduled = false;
-let localModelStartupRestoreCancelledForSession = false;
+let applicationStartupReady = false;
 function scheduleCachedLocalModelRestore() {
     if (localModelStartupRestoreScheduled) return;
     localModelStartupRestoreScheduled = true;
     const attempt = () => {
-        if (localModelStartupRestoreCancelledForSession || !isMyAISelected() || localModelIsReady) return;
-        if (isSending || document.visibilityState === "hidden" || (userInput && userInput.value.trim())) {
-            setTimeout(attempt, 3000);
+        if (!applicationStartupReady || !isMyAISelected() || localModelIsReady) return;
+        if (isSending || document.visibilityState === "hidden") {
+            setTimeout(attempt, 2000);
             return;
         }
-        restoreCachedLocalModelOnStartup().catch(error => console.warn("Automatic local model load did not complete:", error));
+        requestLocalModelAutoRestore("startup");
     };
-    // Render the UI and initialize Drive/chat selectors first; then begin loading
-    // without requiring a manual click or a previous saved-once marker.
-    setTimeout(attempt, 2500);
+    // Load in a background worker only after chat/topic initialization has
+    // completed. It does not block the page, and a typed draft does not suppress it.
+    setTimeout(attempt, 900);
 }
-scheduleCachedLocalModelRestore();
+
 window.addEventListener("online", () => {
     if (isMyAISelected() && !localModelIsReady && !isSending) {
-        cachedModelRestoreStarted = false;
-        setTimeout(() => restoreCachedLocalModelOnStartup().catch(error => console.warn("Online Qwen auto-load retry failed:", error)), 1200);
+        localModelAutoRestoreRetryCount = 0;
+        requestLocalModelAutoRestore("browser online");
+    }
+});
+window.addEventListener("pageshow", () => {
+    if (applicationStartupReady && isMyAISelected() && !localModelIsReady && !isSending) {
+        requestLocalModelAutoRestore("pageshow");
+    }
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && applicationStartupReady && isMyAISelected() && !localModelIsReady && !isSending) {
+        requestLocalModelAutoRestore("tab visible");
     }
 });
 flushRuntimeEventQueue();
@@ -11460,8 +11637,17 @@ updateUsageDisplay();
 updateAlertButtons();
 updateSearchAvailability();
 setStatus("Connecting to AI Hub", "text-yellow-400");
-initializeTopicAgents().finally(() => initializeLocalChats()).then(async () => { await renderRecoverableRequestJobs(); refreshTopicBackgroundStatus().catch(() => {}); schedulePassiveWorkDrain(9000); }).catch(error => console.warn("AI Hub startup was delayed:", error));
 restorePendingRequestDraft();
+initializeTopicAgents().finally(() => initializeLocalChats()).then(async () => {
+    await renderRecoverableRequestJobs();
+    refreshTopicBackgroundStatus().catch(() => {});
+    schedulePassiveWorkDrain(9000);
+}).catch(error => {
+    console.warn("AI Hub startup was delayed:", error);
+}).finally(() => {
+    applicationStartupReady = true;
+    scheduleCachedLocalModelRestore();
+});
 refreshServerStatus().finally(scheduleStatusPolling);
 
 </script>
