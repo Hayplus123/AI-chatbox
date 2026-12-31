@@ -638,6 +638,10 @@ const chatTitleRequests = new Set();
 const CHAT_DATABASE_NAME = "AIHubLocalChatDatabase";
 const CHAT_DATABASE_VERSION = 3;
 let isSending = false;
+// Keep references to the live request UI so even an unexpected outer-handler
+// error can stop the progress animation and leave a clear terminal state.
+let activeRequestProgressTracker = null;
+let activeRequestLoadingMessage = null;
 let attachmentQueue = [];
 let attachmentUploading = false;
 const MAX_CLIENT_ATTACHMENT_BYTES = 7 * 1024 * 1024;
@@ -4257,6 +4261,7 @@ function createAssistantProgressTracker(messageWrapper, query = "", model = "", 
     timer = setInterval(tick, 1000);
 
     return {
+        isStopped() { return stopped; },
         update(title, detail = "") {
             if (steps.length && steps[steps.length - 1].state === "active") steps[steps.length - 1].state = "done";
             activeTitle = customizeTitle(title);
@@ -8666,6 +8671,18 @@ async function handleSend() {
         // request try/finally (for example, during the instant-reply/chat-queue path).
         const reason = String(error && error.message || error || "Unexpected send-handler error.");
         console.error("AI Hub send handler failed:", error);
+        // The outer handler is the final safety net. Mark any still-live progress
+        // card as failed before restoring Send, so the UI never shows "thinking"
+        // after the request handler has already exited.
+        try {
+            if (activeRequestProgressTracker && !activeRequestProgressTracker.isStopped()) {
+                activeRequestProgressTracker.fail("Chat handler stopped", reason);
+            } else if (!activeRequestProgressTracker && activeRequestLoadingMessage && activeRequestLoadingMessage.isConnected) {
+                activeRequestLoadingMessage.remove();
+            }
+        } catch (progressCleanupError) {
+            console.warn("Could not close the active progress display:", progressCleanupError);
+        }
         try {
             appendMessage("assistant", "⚠️ The message could not be sent because the chat handler encountered an error.\n\n" + reason);
         } catch (displayError) {
@@ -8682,7 +8699,11 @@ async function handleSend() {
         activeRequestOriginalText = "";
         currentRequestSpecialistAssignments = [];
         currentRequestSpecialistResults = [];
+        activeRequestProgressTracker = null;
+        activeRequestLoadingMessage = null;
         updateSendButtonMode("send");
+        if (userInput) userInput.focus();
+        try { schedulePassiveWorkDrain(5000); } catch (cleanupError) { console.warn("Could not resume passive work after request cleanup:", cleanupError); }
         sendInvocationLocked = false;
     }
 }
@@ -8863,6 +8884,8 @@ async function handleSendOnce() {
         smartMode,
         manualSearchRequested
     );
+    activeRequestProgressTracker = requestProgress;
+    activeRequestLoadingMessage = loadingMessage;
     let lastProgressStageTitle = "Request accepted";
     let lastProgressStageAt = performance.now();
     const updateRequestProgress = (title, detail = "") => {
@@ -8923,6 +8946,9 @@ async function handleSendOnce() {
     let localChatHistoryContext = String(resumeJob && resumeJob.localChatHistoryContextSnapshot || "");
     let passiveWorkTask = null;
     let passiveWorkTaskId = "";
+    // This value is read by the catch/finally handlers, so it must live in the
+    // function scope rather than inside the try block.
+    let streamedReply = "";
     window.__aiHubAdditionalPassiveTasks = [];
 
     try {
@@ -9550,7 +9576,6 @@ async function handleSendOnce() {
                 processorPlan
             )
         }));
-        let streamedReply = "";
         let data;
         const recoveredFinalReply = resumeJob && String(resumeJob.finalReply || "").trim();
         if (recoveredFinalReply) {
@@ -10203,8 +10228,12 @@ async function handleSendOnce() {
             }
             clearPendingRequestDraft();
             if (activeRequestJobRecord) {
-                await finishActiveRequestJob("interrupted", { stage: "stopped", progressTitle: "Stopped by you", progressDetail: "Completed stages and partial generated text were saved. Resume is available below.", lastError: "Stopped by user", partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
-                await renderRecoverableRequestJobs();
+                try {
+                    await finishActiveRequestJob("interrupted", { stage: "stopped", progressTitle: "Stopped by you", progressDetail: "Completed stages and partial generated text were saved. Resume is available below.", lastError: "Stopped by user", partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
+                    await renderRecoverableRequestJobs();
+                } catch (recoveryError) {
+                    console.warn("The request stopped, but its recovery panel could not be refreshed:", recoveryError);
+                }
             }
             appendMessage("assistant", "⏹ Request stopped. Its saved processing checkpoint can be resumed below.");
             setStatus("Request stopped", "text-yellow-300");
@@ -10213,8 +10242,17 @@ async function handleSendOnce() {
         }
         const rootReason = String(error && error.message || error || "An unexpected error occurred.");
         if (activeRequestJobRecord) {
-            await finishActiveRequestJob("interrupted", { stage: "interrupted", progressTitle: lastProgressStageTitle || "Processing interrupted", progressDetail: rootReason.slice(0, 900), lastError: rootReason.slice(0, 1500), partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
-            await renderRecoverableRequestJobs();
+            try {
+                await finishActiveRequestJob("interrupted", { stage: "interrupted", progressTitle: lastProgressStageTitle || "Processing interrupted", progressDetail: rootReason.slice(0, 900), lastError: rootReason.slice(0, 1500), partialOutput: String(activeRequestJobRecord.partialOutput || streamedReply || "").slice(-24000), specialistResults: currentRequestSpecialistResults || [] });
+                await renderRecoverableRequestJobs();
+            } catch (recoveryError) {
+                console.warn("Request failed and its recovery record could not be finalized:", recoveryError);
+                try {
+                    await persistActiveRequestCheckpoint({ status: "interrupted", stage: "interrupted", lastError: rootReason.slice(0, 1500), partialOutput: String(streamedReply || "").slice(-24000) }, { immediate: true });
+                } catch (fallbackCheckpointError) {
+                    console.warn("Fallback request checkpoint also failed:", fallbackCheckpointError);
+                }
+            }
         }
         const memoryAllocationFailure = /array buffer allocation failed|out of memory|oom|cannot allocate|memory access out of bounds|allocation failed/i.test(rootReason);
         const memoryGuidance = memoryAllocationFailure
@@ -10243,14 +10281,11 @@ async function handleSendOnce() {
             }
             activeRequestJobRecord = null;
         }
-        isSending = false;
-        activeRequestAbortController = null;
-        activeRequestAccepted = false;
-        activeRequestStopRequested = false;
-        activeRequestOriginalText = "";
-        updateSendButtonMode("send");
-        userInput.focus();
-        schedulePassiveWorkDrain(5000);
+        // Send/Stop state is released by handleSend() only after this function
+        // and all of its error/recovery handling have fully completed.
+        // This prevents the composer from returning to Send while a failed
+        // progress/error handler is still unwinding.
+
     }
 }
 
